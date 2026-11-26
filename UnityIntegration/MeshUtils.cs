@@ -7,6 +7,13 @@ using UnityEngine.Rendering;
 
 namespace TileVoxUnity
 {
+    /// <summary>Selects density normals or a separate normal for each terrain triangle.</summary>
+    public enum TerrainShading
+    {
+        Smooth,
+        Flat
+    }
+
     /// <summary>Converts TileVox mesher output into Unity meshes.</summary>
     public static class MeshUtils
     {
@@ -141,6 +148,55 @@ namespace TileVoxUnity
                     foreach (var face in polygon.Triangulate()) yield return face;
         }
 
+        /// <summary>Converts terrain triangles and returns material IDs in submesh order.</summary>
+        public static Mesh ToUnityTriangleMesh(TerrainMesherResult result, TerrainShading shading, out uint[] materialIds)
+        {
+            if (result == null) throw new ArgumentNullException(nameof(result));
+
+            bool flat = shading == TerrainShading.Flat;
+            var source = result.Vertices;
+            int capacity = flat ? checked(result.Triangles.Count * 3) : source.Count;
+            var vertices = new List<Vector3>(capacity);
+            var normals = new List<Vector3>(capacity);
+            var colors = new List<Color32>(capacity);
+            var uvs = new List<Vector2>(capacity);
+            var submeshes = new Dictionary<uint, List<int>>();
+
+            if (!flat)
+                foreach (var vertex in source)
+                    AddVertex(vertex, vertex.normal);
+
+            foreach (var triangle in result.Triangles)
+            {
+                int a = triangle.a, b = triangle.b, c = triangle.c;
+                if (flat)
+                {
+                    TerrainVertex first = source[a], second = source[b], third = source[c];
+                    var faceNormal = Vector3d.Cross(second.position - first.position, third.position - first.position).Normalized;
+                    var normal = new Vector3f((float)faceNormal.x, (float)faceNormal.y, (float)faceNormal.z);
+                    a = vertices.Count;
+                    b = a + 1;
+                    c = a + 2;
+                    AddVertex(first, normal);
+                    AddVertex(second, normal);
+                    AddVertex(third, normal);
+                }
+                AddIndices(submeshes, triangle.material, a, b, c);
+            }
+
+            return CreateIndexedTriangleMesh(vertices, normals, colors, uvs, submeshes, out materialIds);
+
+            void AddVertex(TerrainVertex vertex, Vector3f normal)
+            {
+                var position = new Vector3((float)vertex.position.x, (float)vertex.position.y, (float)vertex.position.z);
+                vertices.Add(position);
+                normals.Add(new Vector3(normal.x, normal.y, normal.z));
+                uvs.Add(new Vector2(position.x, position.z));
+                uint color = vertex.color;
+                colors.Add(new Color32((byte)(color >> 24), (byte)(color >> 16), (byte)(color >> 8), (byte)color));
+            }
+        }
+
         private static Mesh ToUnityIndexedMesh(StructureMesherResult3D result, out uint[] materialIds)
         {
             DMesh3 source = result.Mesh;
@@ -174,17 +230,28 @@ namespace TileVoxUnity
             {
                 int group = source.GetTriangleGroup(id);
                 uint material = materialByGroup.TryGetValue(group, out uint mapped) ? mapped : 0;
-                if (!submeshes.TryGetValue(material, out var indices))
-                {
-                    indices = new List<int>();
-                    submeshes.Add(material, indices);
-                }
                 Index3i triangle = source.GetTriangle(id);
-                indices.Add(indicesByVertex[triangle.a]);
-                indices.Add(indicesByVertex[triangle.b]);
-                indices.Add(indicesByVertex[triangle.c]);
+                AddIndices(submeshes, material, indicesByVertex[triangle.a], indicesByVertex[triangle.b], indicesByVertex[triangle.c]);
             }
 
+            return CreateIndexedTriangleMesh(vertices, normals, colors, uvs, submeshes, out materialIds);
+        }
+
+        private static void AddIndices(Dictionary<uint, List<int>> submeshes, uint material, int a, int b, int c)
+        {
+            if (!submeshes.TryGetValue(material, out var indices))
+            {
+                indices = new List<int>();
+                submeshes.Add(material, indices);
+            }
+            indices.Add(a);
+            indices.Add(b);
+            indices.Add(c);
+        }
+
+        private static Mesh CreateIndexedTriangleMesh(List<Vector3> vertices, List<Vector3> normals,
+            List<Color32> colors, List<Vector2> uvs, Dictionary<uint, List<int>> submeshes, out uint[] materialIds)
+        {
             var mesh = new Mesh { indexFormat = vertices.Count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16 };
             mesh.SetVertices(vertices);
             mesh.SetNormals(normals);

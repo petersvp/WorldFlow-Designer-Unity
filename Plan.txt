@@ -1,0 +1,56 @@
+The Bevel modifier was the single HARDEST algorithm so far...
+
+What remains from core:
+- Lightweight Terrain Mesher (Marching Cubes and TransVoxel)
+- Another Terrain mesher, Dual Contouring - supports smooth and hard meshing - new feature 
+- Custom texture packer with Substance SBSAR support in mind [baker]
+
+- Tilemap Mesh editor [steal from TileVox Legacy]
+	- but instead of numeric ids, it generates Tile assets
+	+ need to rework for WaveFunctionCollapse - need to see how 
+	- for now just port the old Mesher
+- New Voxel Terrain Shader using the Tessellation core and single draw call w/ Texture arrays
+
+- Another Terrain shader that is drop in replacement for URP's terrain shader so i can use Unity heightmap terrains.
+	- Transition between Unity's Terrain AND WorldFlow's Voxel terrains
+	- Terrain Hole support in Voxel terrain 
+
+- Tessellation/Displacement Ocean Vater shader 
+- Water pool shader 
+- Infinite Grass shader [e.g. Halo / RDR2 / GTA VI] 
+- Vine / Extruson shader
+- Boolean Mesher 
+- Procedural mesher, e.g. extrude along curve graphs
+- Graph editor based on Unity splines
+
+The rest of WorldFlow:
+
+- WorldFlow Luminator
+	- Voxel-based realtime global illuminator
+	- URP Lit shader with Luminator lighting 
+	- URP basic shader with Luminator lighting
+	- custom Light components with different shapes!
+	- painting in the Luminator voxel data directly wuth brushes 
+	
+- WorldFlow Canvas - A place to draw your sketches, sculpt your terrains and build your stuff
+	- Layer based, gameobject layers in hierarchy
+		- Layer types: blocks, TileVox tiles, Terrains, Luminator
+		- Vector vased wall/floor acrhitecture sketcher 
+		- diferent ways to "paint":
+			- direct stroke layers 
+			- spline painter layers 
+			- Vector / mesh layers 
+			- ProBuilder control painting
+		- Node based config for advanced stuff 
+		- component config for simple/common stuff
+
+- WorldFlow SpatialDB
+	- Spatial database, stores Canvas data, supports realtime streaming 
+
+- WorldFlow Streamer 
+	- Graph based world streamer using SpatialDB
+	- Dynamic load/unload of parts of the world, e.g. building interiors, sewers
+	- Intended use: BIG Open worlds, e.g. Dying Light, GTA-style
+	
+Price = $XXX? 
+This competes with almost everything in the Asset Store! 

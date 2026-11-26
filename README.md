@@ -2,8 +2,8 @@
 
 Pi-Dev WorldFlow Designer is a Unity tool for level designers, game designers, and
 prototypers. Paint some terrain with auto prefab placement, draw some spline graph roads,
-sketch a floor plan, build some walls and structures, all in in the same workspace. 
-Then let our procdeural node-graph system build the things for you. 
+sketch a floor plan, build some walls and structures, all in the same workspace. 
+Then let our procedural node-graph system build the things for you. 
 
 And most of this is also non-destructive, though, don't expect it 
 updating your entire world if you misplanned a road.
@@ -12,7 +12,7 @@ Pi-Dev WorldFlow Designer is in development and is not yet available.
 
 ## WorldFlow Canvas
 
-Canvas is the min 3D-volume place where you sketch, sculpt, and build. 
+Canvas is the main 3D-volume place where you sketch, sculpt, and build. 
 Place blocks, 3D tilemaps, terrain, and lighting into separate layers in Unity's hierarchy.
 Canvas's layer system is GameObject based, and each Canvas object is intended to represent one level design feature. 
 You can nest canvases and save canvases as assets and expose parameters, like in Blender's geometry nodes.
@@ -30,7 +30,7 @@ You can nest canvases and save canvases as assets and expose parameters, like in
 
 - **Build along curves.** Draw connected paths and generate shapes such as
   pipes or trim along them. Round edges, join shapes, or cut openings as you
-  work. Then define your roars, pipe systems or even procedural vines.
+  work. Then define your roads, pipe systems or even procedural vines.
 
 ## WorldFlow Terrain
 
@@ -40,7 +40,7 @@ You can nest canvases and save canvases as assets and expose parameters, like in
 - **Voxel terrains** uses Marching Cubes for sculpted hills, caves, and
   overhangs, or Dual Contouring to combine sharp cliffs and corners
   with smooth ground in the same surface. 
-- **Spline based zonprefab placement.** Define an area that defines vegeration, or fences, or road boundaries. 
+- **Spline based zone prefab placement.** Define an area that defines vegetation, or fences, or road boundaries. 
 
 And all our terrain support hardware-level GPU tessellation and heightmap displacement for the finest details. 
 
@@ -53,8 +53,8 @@ or cut an opening where a spline meets a wall.
 Single graph can define behaviors for all WorldFlow Canvas features,
 but are the core of spline objects, floors, walls and volume objects,
 but each graph is defined with single primary usage in mind.
-And most of there prefabs can be customized after built, because graph objects 
-expose ways to override its reslts and manually attach objects.
+And most of their prefabs can be customized after built, because graph objects 
+expose ways to override its results and manually attach objects.
 
 ### Build along splines
 
@@ -71,7 +71,7 @@ feature. For example, when a path reaches a wall, the graph can cut an opening
 or place the piece you supplied for that intersection, or just let it clip through.
 
 Graphs can have priority, which is also overridable per instance.
-So you can define a single whole railway tunnel logic with single spline asset
+So you can define a single whole railway tunnel logic with a single spline asset
 
 ### Work across Canvas layers
 
@@ -105,7 +105,7 @@ with brushes on a Canvas lighting layer. Every WorldFlow shader supports Luminat
 and WorldFlow includes an expanded URP shaders for your non-WorldFlow objects. 
 Materials with emissive maps also emit light into the lighting volume.
 
-So your procedural dungeon genreators will support dynamic GI during runtime,
+So your procedural dungeon generators will support dynamic GI during runtime,
 and you can opt-out of baking everything, though Luminator is optional.
 
 ### WorldFlow SpatialDB
