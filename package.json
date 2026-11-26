@@ -4,8 +4,8 @@
   "displayName": "Pi-Dev WorldFlow Designer",
   "description": "Rapid procedural world-building suite.",
   "dependencies": {
-    "com.pidev.nodegraph": "0.1.0",
     "com.unity.splines": "2.8.4",
-	"com.unity.mathematics": "1.2.1"
+	"com.unity.mathematics": "1.2.1",
+	"com.unity.nuget.newtonsoft-json": "3.2.1"
   }
 }
