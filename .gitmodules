@@ -6,10 +6,6 @@
 	path = TileVox
 	url = https://github.com/petersvp/TileVox.git
 	branch = main
-[submodule "geometry4Sharp"]
-	path = geometry4Sharp
-	url = https://github.com/NewWheelTech/geometry4Sharp.git
-	branch = main
 [submodule "PdNodeGraph"]
 	path = PdNodeGraph
 	url = https://github.com/Pi-Dev/Node-Graph-Toolkit-Unity.git

@@ -1,15 +1,19 @@
-The Bevel modifier was the single HARDEST algorithm so far...
-
 What remains from core:
-- Lightweight Terrain Mesher (Marching Cubes and TransVoxel)
-- Another Terrain mesher, Dual Contouring - supports smooth and hard meshing - new feature 
-- Custom texture packer with Substance SBSAR support in mind [baker]
+[##] - GPU Lightweight Terrain Mesher (Marching Cubes and TransVoxel)
+[--]	- LOD switches and Transvoxel 
+[##] PdNodeGraph
 
-- Tilemap Mesh editor [steal from TileVox Legacy]
-	- but instead of numeric ids, it generates Tile assets
-	+ need to rework for WaveFunctionCollapse - need to see how 
-	- for now just port the old Mesher
-- New Voxel Terrain Shader using the Tessellation core and single draw call w/ Texture arrays
+[--] - Another Terrain mesher, Dual Contouring - supports smooth and hard meshing - new feature 
+[--] - Special Terrain texture packer for Texture2DArray one-pass rendering of terrains
+[--]	- Find a way to add Tessellation/Displacement to Unity's Terrain
+[--]	- Expose ANL TO Unity heightmap terrain
+[--] - New Shader with T/D + single draw call w/ Texture arrays
+
+
+[--]- Tilemap Mesh editor [get from TileVox Legacy]
+[--]	- but instead of numeric ids, it generates Tile assets
+[--]	+ need to rework for WaveFunctionCollapse - need to see how 
+[--]	- for now just port the old Mesher
 
 - Another Terrain shader that is drop in replacement for URP's terrain shader so i can use Unity heightmap terrains.
 	- Transition between Unity's Terrain AND WorldFlow's Voxel terrains

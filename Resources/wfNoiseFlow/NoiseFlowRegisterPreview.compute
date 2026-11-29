@@ -1,0 +1,35 @@
+#pragma kernel PreviewGraph
+#include "Packages/com.pidev.worldflow/Resources/wfNoiseFlow/NoiseFlowRegisterInterpreter.hlsl"
+
+#define NFL_REGISTER_PREVIEW_THREADS_X 8u
+#define NFL_REGISTER_PREVIEW_THREADS_Y 8u
+
+RWTexture2D<unorm float4> _PreviewTexture;
+uint _PreviewSize;
+float _PreviewScale;
+float _PreviewSlice;
+uint _CoordinateDimension;
+uint _ProgramIndex;
+
+float4 ToRegisterPreviewColor(float4 value, uint outputType)
+{
+    [branch] if (outputType == 2u) return saturate(value);
+    [branch] if (outputType == 1u)
+        return float4(saturate(value.xyz * 0.5 + 0.5), 1.0);
+    float gray = saturate(value.x * 0.5 + 0.5);
+    return float4(gray, gray, gray, 1.0);
+}
+
+[numthreads(NFL_REGISTER_PREVIEW_THREADS_X, NFL_REGISTER_PREVIEW_THREADS_Y, 1)]
+void PreviewGraph(uint3 id : SV_DispatchThreadID)
+{
+    [branch] if (id.x >= _PreviewSize || id.y >= _PreviewSize) return;
+    float2 uv = (float2(id.xy) + 0.5) / (float)_PreviewSize;
+    float2 planePosition = (uv * 2.0 - 1.0) * _PreviewScale;
+    float3 position = float3(planePosition, _PreviewSlice);
+    uint sampleIndex = id.y * _PreviewSize + id.x;
+    float4 value = EvaluateRegisterProgram(_ProgramIndex, position,
+        _CoordinateDimension, sampleIndex);
+    uint outputType = (uint)_RegisterPrograms[_ProgramIndex].w;
+    _PreviewTexture[id.xy] = ToRegisterPreviewColor(value, outputType);
+}

@@ -1,0 +1,164 @@
+#pragma kernel Count
+#pragma kernel Emit
+
+// Kernel entry points only; shared sampling, Cubic behavior, and Exact clipping live in includes.
+#include "MarchingCubesCommon.hlsl"
+#include "MarchingCubesCubic.hlsl"
+#include "MarchingCubesExact.hlsl"
+
+#define MC_KERNEL_THREADS 64
+
+// CPU DispatchBatches uses the same 64-thread group size.
+[numthreads(MC_KERNEL_THREADS, 1, 1)]
+void Count(uint3 thread : SV_DispatchThreadID)
+{
+    uint index = _CubeStart + thread.x;
+    if (index >= _CubeCount) return;
+
+    int3 origin;
+    if (!CubeOrigin(index, origin)) return;
+
+    bool needsExactBoundary =
+        _MaterialBoundaryMode == BOUNDARY_MODE_EXACT || _ColorBoundaryMode == BOUNDARY_MODE_EXACT;
+    Voxel corners[MC_CORNER_COUNT];
+    float3 cornerNormals[MC_CORNER_COUNT];
+    uint mask = MC_EMPTY_CASE_MASK;
+    [unroll]
+    for (uint corner = 0u; corner < MC_CORNER_COUNT; ++corner)
+    {
+        corners[corner] = Sample(origin + CornerOffset(corner));
+        if (needsExactBoundary) cornerNormals[corner] = float3(0, 0, 0);
+        if (corners[corner].density > 0.0) mask |= 1u << corner;
+    }
+    if (mask == MC_EMPTY_CASE_MASK || mask == MC_FULL_CASE_MASK) return;
+
+    uint rowStart = mask * MC_TABLE_ROW_WIDTH;
+    uint outputCount = 0u;
+    [loop]
+    for (uint entry = 0u; entry < MC_TABLE_TRIANGLE_INDEX_COUNT; entry += 3u)
+    {
+        int first = _TriangleTable[rowStart + entry];
+        if (first < 0) break;
+        if (!needsExactBoundary)
+        {
+            ++outputCount;
+            continue;
+        }
+
+        BoundarySample sampleA, sampleB, sampleC;
+        Vertex a = Crossing(origin, (uint)first, corners, cornerNormals, sampleA);
+        Vertex b = Crossing(origin, (uint)_TriangleTable[rowStart + entry + 2u],
+            corners, cornerNormals, sampleB);
+        Vertex c = Crossing(origin, (uint)_TriangleTable[rowStart + entry + 1u],
+            corners, cornerNormals, sampleC);
+        outputCount += ProcessExactSurfaceTriangle(a, b, c,
+            sampleA, sampleB, sampleC, 0u, 0u, false);
+    }
+    if (outputCount != 0u) InterlockedAdd(_TriangleCount[0], outputCount);
+}
+
+[numthreads(MC_KERNEL_THREADS, 1, 1)]
+void Emit(uint3 thread : SV_DispatchThreadID)
+{
+    uint index = _CubeStart + thread.x;
+    if (index >= _CubeCount) return;
+
+    int3 origin;
+    if (!CubeOrigin(index, origin)) return;
+
+    Voxel corners[MC_CORNER_COUNT];
+    uint mask = MC_EMPTY_CASE_MASK;
+    [unroll]
+    for (uint corner = 0u; corner < MC_CORNER_COUNT; ++corner)
+    {
+        corners[corner] = Sample(origin + CornerOffset(corner));
+        if (corners[corner].density > 0.0) mask |= 1u << corner;
+    }
+    if (mask == MC_EMPTY_CASE_MASK || mask == MC_FULL_CASE_MASK) return;
+
+    uint rowStart = mask * MC_TABLE_ROW_WIDTH;
+    uint cubeMaterial = 0u;
+    uint cubeColor = 0u;
+    bool cubicMaterial = _CubicMaterial != 0;
+    bool cubicColor = _ColorBoundaryMode == BOUNDARY_MODE_CUBIC;
+    if (cubicMaterial || cubicColor)
+    {
+        CubeSurfaceInfo current = GetCubeSurfaceInfo(origin, corners, mask);
+        cubeMaterial = current.material;
+        cubeColor = current.color;
+        float sourceArea = current.surfaceArea;
+
+        int3 scanOrigin = origin;
+        uint connectedFace = current.topSolid;
+        [loop]
+        while (connectedFace != 0u && scanOrigin.y < _MesherMax.y)
+        {
+            ++scanOrigin.y;
+            CubeSurfaceInfo adjacent = SampleCubeSurfaceInfo(scanOrigin);
+            if (adjacent.bottomSolid == 0u) break;
+            if (adjacent.surfaceArea > sourceArea)
+            {
+                sourceArea = adjacent.surfaceArea;
+                if (cubicMaterial) cubeMaterial = adjacent.material;
+                if (cubicColor) cubeColor = adjacent.color;
+            }
+            connectedFace = adjacent.topSolid;
+        }
+
+        scanOrigin = origin;
+        connectedFace = current.bottomSolid;
+        [loop]
+        while (connectedFace != 0u && scanOrigin.y > _MesherMin.y)
+        {
+            --scanOrigin.y;
+            CubeSurfaceInfo adjacent = SampleCubeSurfaceInfo(scanOrigin);
+            if (adjacent.topSolid == 0u) break;
+            if (adjacent.surfaceArea > sourceArea)
+            {
+                sourceArea = adjacent.surfaceArea;
+                if (cubicMaterial) cubeMaterial = adjacent.material;
+                if (cubicColor) cubeColor = adjacent.color;
+            }
+            connectedFace = adjacent.bottomSolid;
+        }
+    }
+
+    float3 cornerNormals[MC_CORNER_COUNT];
+    [unroll]
+    for (uint corner = 0u; corner < MC_CORNER_COUNT; ++corner)
+    {
+        cornerNormals[corner] = _FlatShading != 0
+            ? float3(0, 0, 0) : DensityNormal(origin + CornerOffset(corner));
+    }
+
+    [loop]
+    for (uint entry = 0u; entry < MC_TABLE_TRIANGLE_INDEX_COUNT; entry += 3u)
+    {
+        int first = _TriangleTable[rowStart + entry];
+        if (first < 0) break;
+
+        BoundarySample sampleA, sampleB, sampleC;
+        Vertex a = Crossing(origin, (uint)first, corners, cornerNormals, sampleA);
+        Vertex b = Crossing(origin, (uint)_TriangleTable[rowStart + entry + 2u],
+            corners, cornerNormals, sampleB);
+        Vertex c = Crossing(origin, (uint)_TriangleTable[rowStart + entry + 1u],
+            corners, cornerNormals, sampleC);
+
+        float3 crossNormal = cross(b.position - a.position, c.position - a.position);
+        float normalLengthSquared = dot(crossNormal, crossNormal);
+        float3 faceNormal = normalLengthSquared > MC_FACE_NORMAL_EPSILON_SQUARED
+            ? crossNormal * rsqrt(normalLengthSquared) : float3(0, 1, 0);
+        if (_FlatShading != 0)
+        {
+            a.normal = faceNormal;
+            b.normal = faceNormal;
+            c.normal = faceNormal;
+        }
+
+        if (_MaterialBoundaryMode == BOUNDARY_MODE_EXACT || _ColorBoundaryMode == BOUNDARY_MODE_EXACT)
+            ProcessExactSurfaceTriangle(a, b, c, sampleA, sampleB, sampleC,
+                cubeMaterial, cubeColor, true);
+        else
+            WriteSimpleSurfaceTriangle(a, b, c, cubeMaterial, cubeColor);
+    }
+}

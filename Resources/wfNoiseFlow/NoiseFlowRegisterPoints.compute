@@ -1,0 +1,19 @@
+#pragma kernel EvaluatePoints
+#include "Packages/com.pidev.worldflow/Resources/wfNoiseFlow/NoiseFlowRegisterInterpreter.hlsl"
+
+#define NFL_REGISTER_POINT_THREADS 64u
+
+StructuredBuffer<float4> _InputPoints;
+RWStructuredBuffer<float4> _PointResults;
+uint _PointCount;
+uint _CoordinateDimension;
+uint _ProgramIndex;
+
+[numthreads(NFL_REGISTER_POINT_THREADS, 1, 1)]
+void EvaluatePoints(uint3 id : SV_DispatchThreadID)
+{
+    [branch] if (id.x >= _PointCount) return;
+    float3 position = _InputPoints[id.x].xyz;
+    _PointResults[id.x] = EvaluateRegisterProgram(_ProgramIndex, position,
+        _CoordinateDimension, id.x);
+}
