@@ -14,22 +14,23 @@ struct NFLFractalAccumulator
     uint type;
     uint octave;
     float lacunarity;
-    float h;
+    float persistence;
     float gain;
     float offset;
     float value;
     float feedback;
 };
 
-NFLFractalAccumulator NFLFractalBegin(uint type, float lacunarity, float h, float gain, float offset)
+NFLFractalAccumulator NFLFractalBegin(uint type, float lacunarity, float persistence)
 {
     NFLFractalAccumulator state;
     state.type = type;
     state.octave = 0u;
     state.lacunarity = lacunarity;
-    state.h = h;
-    state.gain = gain;
-    state.offset = offset;
+    state.persistence = persistence;
+    state.gain = type == NFL_FRACTAL_HYBRIDMULTI ? 1.0 : 0.5;
+    state.offset = type == NFL_FRACTAL_RIDGEDMULTI ? 1.0 :
+        type == NFL_FRACTAL_HYBRIDMULTI ? 0.7 : 0.0;
     state.value = type == NFL_FRACTAL_MULTI ? 1.0 : 0.0;
     state.feedback = 0.0;
     return state;
@@ -37,7 +38,13 @@ NFLFractalAccumulator NFLFractalBegin(uint type, float lacunarity, float h, floa
 
 void NFLFractalAccumulate(inout NFLFractalAccumulator state, float source)
 {
-    float amplitude = pow(state.lacunarity, -(float)state.octave * state.h);
+    float amplitude = 1.0;
+    [branch] if (state.octave > 0u)
+    {
+        amplitude = pow(abs(state.persistence), (float)state.octave);
+        [branch] if (state.persistence < 0.0 && (state.octave % 2u) != 0u)
+            amplitude = -amplitude;
+    }
     [branch] if (state.type == NFL_FRACTAL_FBM)
     {
         state.value += source * amplitude;
@@ -65,7 +72,7 @@ void NFLFractalAccumulate(inout NFLFractalAccumulator state, float source)
         else
         {
             float signal = (source + state.offset) * amplitude;
-            state.value += min(state.feedback, 1.0) * signal;
+            state.value += state.feedback * signal;
             state.feedback *= state.gain * signal;
         }
     }
@@ -74,14 +81,7 @@ void NFLFractalAccumulate(inout NFLFractalAccumulator state, float source)
 
 float NFLFractalFinishRaw(NFLFractalAccumulator state)
 {
-    float value = state.value;
-    [branch] if (state.type == NFL_FRACTAL_BILLOW) value += 0.5;
-    return value;
-}
-
-float NFLFractalFinishClamped(NFLFractalAccumulator state)
-{
-    return clamp(NFLFractalFinishRaw(state), -1.0, 1.0);
+    return state.value;
 }
 
 float NFLFractalFbmAmplitude(uint octave, float persistence)
@@ -151,7 +151,7 @@ float NFLRandomize(uint seed, float low, float high)
 float NFLCurveSection(float lowValue, float t0, float t1, float value0, float value1, float control)
 {
     [branch] if (control < t0) return lowValue;
-    float t = saturate((control - t0) / (t1 - t0));
+    float t = (control - t0) / (t1 - t0);
     t = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
     return lerp(value0, value1, t);
 }
@@ -206,14 +206,15 @@ float NFLHexBump(float2 position)
     float2 projection1 = axis1 * dot(delta, axis1);
     float distance0 = length(delta - projection0);
     float distance1 = length(delta - projection1);
-    return (distance0 < distance1 ? length(projection0) : length(projection1)) /
+    float bump = 1.0 - (distance0 < distance1 ? length(projection0) : length(projection1)) /
         0.8660254037844386;
+    return bump * 2.0 - 1.0;
 }
 
 float NFLHexTile(float2 position, uint seed)
 {
     int2 tile = NFLHexTileIndex(position);
-    return (float)(NoiseFlowHash2(tile, seed) & 255u) / 255.0;
+    return NoiseFlowHashToSignedFloat(NoiseFlowHash2(tile, seed));
 }
 
 #endif

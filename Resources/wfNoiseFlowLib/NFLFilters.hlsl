@@ -2,19 +2,38 @@
 #define NFL_FILTERS_INCLUDED
 
 float NFLClamp(float value, float low, float high) { return clamp(value, low, high); }
+float NFLModulus(float value, float modulus)
+{
+    [branch] if (modulus == 0.0) return value;
+    return fmod(value, modulus);
+}
+
+float NFLTerracing(float value, float modulus, float strength)
+{
+    [branch] if (modulus == 0.0) return value;
+    float terraced = round(value / modulus) * modulus;
+    return lerp(value, terraced, strength);
+}
+
+float NFLBiasUnit(float bias, float value)
+{
+    float exponent = log(abs(bias)) / log(0.5);
+    return sign(value) * pow(abs(value), exponent);
+}
+
 float NFLBias(float bias, float value)
 {
-    value = saturate(value);
-    bias = saturate(bias);
-    return pow(value, log(max(bias, 1e-20)) / log(0.5));
+    float normalized = value * 0.5 + 0.5;
+    return NFLBiasUnit(bias, normalized) * 2.0 - 1.0;
 }
 
 float NFLGain(float gain, float value)
 {
-    value = saturate(value);
-    gain = saturate(gain);
-    [branch] if (value < 0.5) return 0.5 * NFLBias(1.0 - gain, 2.0 * value);
-    return 1.0 - 0.5 * NFLBias(1.0 - gain, 2.0 - 2.0 * value);
+    float normalized = value * 0.5 + 0.5;
+    float adjusted = normalized < 0.5
+        ? 0.5 * NFLBiasUnit(1.0 - gain, 2.0 * normalized)
+        : 1.0 - 0.5 * NFLBiasUnit(1.0 - gain, 2.0 - 2.0 * normalized);
+    return adjusted * 2.0 - 1.0;
 }
 
 float NFLTiers(float value, float tierCount)
@@ -36,7 +55,7 @@ float NFLSmoothTiers(float value, float tierCount)
 
 float NFLSigmoid(float value, float center, float ramp)
 {
-    return 1.0 / (1.0 + exp(-ramp * (value - center)));
+    return 2.0 / (1.0 + exp(-ramp * (value - center))) - 1.0;
 }
 
 float NFLRadial2D(float2 position) { return length(position); }
@@ -59,20 +78,23 @@ float NFLForwardDerivative(float valueAtPosition, float valueAtPositiveOffset, f
     return (valueAtPosition - valueAtPositiveOffset) / spacing;
 }
 
-float NFLStep(float value, float control) { return control < value ? 0.0 : 1.0; }
+float NFLStep(float value, float control) { return control < value ? -1.0 : 1.0; }
 float NFLLinearStep(float low, float high, float control)
 {
-    return saturate((control - low) / (high - low));
+    [branch] if (high == low) return control < low ? -1.0 : 1.0;
+    return 2.0 * (control - low) / (high - low) - 1.0;
 }
 float NFLSmoothStep(float low, float high, float control)
 {
-    float t = NFLLinearStep(low, high, control);
-    return t * t * (3.0 - 2.0 * t);
+    [branch] if (high == low) return control < low ? -1.0 : 1.0;
+    float t = (control - low) / (high - low);
+    return 2.0 * t * t * (3.0 - 2.0 * t) - 1.0;
 }
 float NFLSmootherStep(float low, float high, float control)
 {
-    float t = NFLLinearStep(low, high, control);
-    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    [branch] if (high == low) return control < low ? -1.0 : 1.0;
+    float t = (control - low) / (high - low);
+    return 2.0 * t * t * t * (t * (t * 6.0 - 15.0) + 10.0) - 1.0;
 }
 
 #endif

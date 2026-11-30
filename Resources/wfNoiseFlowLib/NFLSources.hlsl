@@ -367,9 +367,15 @@ float NoiseFlowSampleBasis2D(float2 position, uint basis, uint seed, uint interp
     [branch] if (basis == NOISE_FLOW_BASIS_GRADVAL) return NoiseFlowGradval2D(position, seed, interpolation);
     [branch] if (basis == NOISE_FLOW_BASIS_SIMPLEX) return NoiseFlowSimplex2D(position, seed);
     [branch] if (basis == NOISE_FLOW_BASIS_CELLULAR)
-        return NoiseFlowCellular2D(position, seed, distanceFunction,
-            cellularMode == 0u ? float4(1.0, 0.0, 0.0, 0.0) : 0.0,
-            cellularMode == 1u ? float4(1.0, 0.0, 0.0, 0.0) : 0.0);
+    {
+        float4 featureWeights = cellularMode == 0u ? float4(1.0, 0.0, 0.0, 0.0) :
+            cellularMode == 2u ? float4(-1.0, 1.0, 0.0, 0.0) : 0.0;
+        float4 displacementWeights = cellularMode == 1u ? float4(1.0, 0.0, 0.0, 0.0) : 0.0;
+        float cellularValue = NoiseFlowCellular2D(position, seed, distanceFunction,
+            featureWeights, displacementWeights);
+        [branch] if (cellularMode == 0u) return 1.0 - cellularValue * 2.0;
+        return cellularMode == 1u ? cellularValue : cellularValue * 2.0 - 1.0;
+    }
     return NoiseFlowWhite2D(position, seed);
 }
 
@@ -381,9 +387,15 @@ float NoiseFlowSampleBasis3D(float3 position, uint basis, uint seed, uint interp
     [branch] if (basis == NOISE_FLOW_BASIS_GRADVAL) return NoiseFlowGradval3D(position, seed, interpolation);
     [branch] if (basis == NOISE_FLOW_BASIS_SIMPLEX) return NoiseFlowSimplex3D(position, seed);
     [branch] if (basis == NOISE_FLOW_BASIS_CELLULAR)
-        return NoiseFlowCellular3D(position, seed, distanceFunction,
-            cellularMode == 0u ? float4(1.0, 0.0, 0.0, 0.0) : 0.0,
-            cellularMode == 1u ? float4(1.0, 0.0, 0.0, 0.0) : 0.0);
+    {
+        float4 featureWeights = cellularMode == 0u ? float4(1.0, 0.0, 0.0, 0.0) :
+            cellularMode == 2u ? float4(-1.0, 1.0, 0.0, 0.0) : 0.0;
+        float4 displacementWeights = cellularMode == 1u ? float4(1.0, 0.0, 0.0, 0.0) : 0.0;
+        float cellularValue = NoiseFlowCellular3D(position, seed, distanceFunction,
+            featureWeights, displacementWeights);
+        [branch] if (cellularMode == 0u) return 1.0 - cellularValue * 2.0;
+        return cellularMode == 1u ? cellularValue : cellularValue * 2.0 - 1.0;
+    }
     return NoiseFlowWhite3D(position, seed);
 }
 

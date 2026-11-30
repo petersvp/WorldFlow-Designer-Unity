@@ -26,7 +26,7 @@ namespace WorldFlow.Noise
         Position = 100, ScaleDomainPosition = 101, ScaleXPosition = 102,
         ScaleYPosition = 103, ScaleZPosition = 104, TranslateDomainPosition = 105,
         TranslateXPosition = 106, TranslateYPosition = 107, TranslateZPosition = 108,
-        RotateDomainPosition = 109
+        RotateDomainPosition = 109, Modulus = 110, Terracing = 111, BroadcastVector3 = 112
     }
 
     public enum NFLRegisterValueType
@@ -113,8 +113,8 @@ namespace WorldFlow.Noise
                 }
 
                 AttributePortSource.GetPorts(model, ports);
-                Port? output = FindOutputPort(ports);
-                if (!output.HasValue)
+                Port output = FindOutputPort(ports);
+                if (output == null)
                 {
                     AddInvalidProgram(state, instructionStart, operandStart,
                         "Node " + nodeIndex + " has no output port.");
@@ -122,7 +122,7 @@ namespace WorldFlow.Noise
                 }
 
                 uint position = Emit(state, NFLRegisterOpcode.Position, Array.Empty<uint>(), Vector4.zero);
-                if (!TryCompileNode(state, graph, nodeIndex, output.Value.name, position,
+                if (!TryCompileNode(state, graph, nodeIndex, output.name, position,
                     out uint outputRegister))
                 {
                     AddInvalidProgram(state, instructionStart, operandStart, "Node " + nodeIndex +
@@ -131,7 +131,7 @@ namespace WorldFlow.Noise
                 }
 
                 state.maxRegisterCount = Mathf.Max(state.maxRegisterCount, (int)state.nextRegister);
-                NFLRegisterValueType outputType = GetValueType(output.Value.typeName);
+                NFLRegisterValueType outputType = GetValueType(output.typeName);
                 state.programs.Add(new Vector4(instructionStart,
                     state.instructions.Count - instructionStart, outputRegister, (float)outputType));
             }
@@ -165,6 +165,7 @@ namespace WorldFlow.Noise
                 }
 
                 string type = model.GetType().Name;
+                if (type == "FormulaNode") return CompileFormula(state, graph, nodeIndex, position, key, out result);
                 if (type == "AddNode") return CompileBinary(state, graph, nodeIndex, position, "A", "B", NFLRegisterOpcode.Add, key, out result);
                 if (type == "SubtractNode") return CompileBinary(state, graph, nodeIndex, position, "A", "B", NFLRegisterOpcode.Subtract, key, out result);
                 if (type == "MultiplyNode") return CompileBinary(state, graph, nodeIndex, position, "A", "B", NFLRegisterOpcode.Multiply, key, out result);
@@ -172,6 +173,8 @@ namespace WorldFlow.Noise
                 if (type == "MinNode") return CompileBinary(state, graph, nodeIndex, position, "A", "B", NFLRegisterOpcode.Min, key, out result);
                 if (type == "MaxNode") return CompileBinary(state, graph, nodeIndex, position, "A", "B", NFLRegisterOpcode.Max, key, out result);
                 if (type == "PowNode") return CompileBinary(state, graph, nodeIndex, position, "A", "B", NFLRegisterOpcode.Pow, key, out result);
+                if (type == "ModulusNode") return CompileInputs(state, graph, nodeIndex, position,
+                    new[] { "Value", "Modulus" }, NFLRegisterOpcode.Modulus, Vector4.zero, key, out result);
                 if (type == "AbsNode") return CompileUnary(state, graph, nodeIndex, position, "Value", NFLRegisterOpcode.Abs, key, out result);
                 if (type == "SinNode") return CompileUnary(state, graph, nodeIndex, position, "Value", NFLRegisterOpcode.Sin, key, out result);
                 if (type == "CosNode") return CompileUnary(state, graph, nodeIndex, position, "Value", NFLRegisterOpcode.Cos, key, out result);
@@ -179,13 +182,13 @@ namespace WorldFlow.Noise
                 if (type == "ASinNode") return CompileUnary(state, graph, nodeIndex, position, "Value", NFLRegisterOpcode.ASin, key, out result);
                 if (type == "ACosNode") return CompileUnary(state, graph, nodeIndex, position, "Value", NFLRegisterOpcode.ACos, key, out result);
                 if (type == "ATanNode") return CompileUnary(state, graph, nodeIndex, position, "Value", NFLRegisterOpcode.ATan, key, out result);
+                if (type == "ScaleOffsetNode") return CompileScaleOffset(state, graph, nodeIndex, position, key, out result);
 
                 if (type == "ValueBasisNode") return CompileBasis(state, graph, nodeIndex, position, NFLRegisterOpcode.BasisValue, key, out result);
                 if (type == "GradientBasisNode") return CompileBasis(state, graph, nodeIndex, position, NFLRegisterOpcode.BasisGradient, key, out result);
                 if (type == "GradValBasisNode") return CompileBasis(state, graph, nodeIndex, position, NFLRegisterOpcode.BasisGradVal, key, out result);
                 if (type == "SimplexBasisNode") return CompileBasis(state, graph, nodeIndex, position, NFLRegisterOpcode.BasisSimplex, key, out result);
                 if (type == "CellularBasisNode") return CompileCellular(state, graph, nodeIndex, position, key, out result);
-                if (type == "Noise3DNode") return CompileNoise3D(state, graph, nodeIndex, position, key, out result);
                 if (type == "FractalNode") return CompileFractal(state, graph, nodeIndex, position, key, out result);
 
                 if (type == "ScaleDomainNode") return CompileDomainTransform(state, graph, nodeIndex, outputName, position, "Scale", NFLRegisterOpcode.ScaleDomainPosition, key, out result);
@@ -205,6 +208,8 @@ namespace WorldFlow.Noise
                 if (type == "GainNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Gain" }, NFLRegisterOpcode.Gain, Vector4.zero, key, out result);
                 if (type == "TiersNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Tier Count" }, NFLRegisterOpcode.Tiers, Vector4.zero, key, out result);
                 if (type == "SmoothTiersNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Tier Count" }, NFLRegisterOpcode.SmoothTiers, Vector4.zero, key, out result);
+                if (type == "TerracingNode") return CompileInputs(state, graph, nodeIndex, position,
+                    new[] { "Value", "Modulus", "Strength" }, NFLRegisterOpcode.Terracing, Vector4.zero, key, out result);
                 if (type == "SigmoidNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Center", "Ramp" }, NFLRegisterOpcode.Sigmoid, Vector4.zero, key, out result);
                 if (type == "RadialNode") return EmitCached(state, NFLRegisterOpcode.Radial, new[] { position }, Vector4.zero, key, out result);
                 if (type == "XNode") return EmitCached(state, NFLRegisterOpcode.CoordinateX, new[] { position }, Vector4.zero, key, out result);
@@ -221,7 +226,7 @@ namespace WorldFlow.Noise
                 if (type == "SmootherStepNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Low", "High" }, NFLRegisterOpcode.SmootherStep, Vector4.zero, key, out result);
                 if (type == "CurveSectionNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Control", "T0", "T1", "Value 0", "Value 1" }, NFLRegisterOpcode.CurveSection, Vector4.zero, key, out result);
                 if (type == "HexTileNode") return CompileHexTile(state, graph, nodeIndex, position, key, out result);
-                if (type == "HexBumpNode") return EmitCached(state, NFLRegisterOpcode.HexBump, new[] { position }, Vector4.zero, key, out result);
+                if (type == "HexBumpNode") return CompileHexBump(state, graph, nodeIndex, position, key, out result);
                 if (type == "ExtractRedNode") return CompileUnary(state, graph, nodeIndex, position, "Color", NFLRegisterOpcode.ExtractRed, key, out result);
                 if (type == "ExtractGreenNode") return CompileUnary(state, graph, nodeIndex, position, "Color", NFLRegisterOpcode.ExtractGreen, key, out result);
                 if (type == "ExtractBlueNode") return CompileUnary(state, graph, nodeIndex, position, "Color", NFLRegisterOpcode.ExtractBlue, key, out result);
@@ -238,6 +243,83 @@ namespace WorldFlow.Noise
         private static bool CompileBinary(CompileState state, NFLGraph graph, int node, uint position,
             string a, string b, NFLRegisterOpcode opcode, CompileKey key, out uint result) =>
             CompileInputs(state, graph, node, position, new[] { a, b }, opcode, Vector4.zero, key, out result);
+
+        private static bool CompileScaleOffset(CompileState state, NFLGraph graph, int node,
+            uint position, CompileKey key, out uint result)
+        {
+            if (!TryCompileInput(state, graph, node, "Value", position, out uint value) ||
+                !TryCompileInput(state, graph, node, "Scale", position, out uint scale) ||
+                !TryCompileInput(state, graph, node, "Offset", position, out uint offset))
+            {
+                result = 0u;
+                return false;
+            }
+
+            uint scaledValue = Emit(state, NFLRegisterOpcode.Multiply,
+                new[] { value, scale }, Vector4.zero);
+            result = EmitCached(state, NFLRegisterOpcode.Add,
+                new[] { scaledValue, offset }, Vector4.zero, key);
+            return true;
+        }
+
+        private static bool CompileFormula(CompileState state, NFLGraph graph, int node,
+            uint position, CompileKey key, out uint result)
+        {
+            NFLGraphNodes.FormulaNode formula = (NFLGraphNodes.FormulaNode)graph.GetNode(node).model;
+            NFLFormulaParseResult parsed = NFLFormulaParser.Parse(formula.expression);
+            if (!string.IsNullOrEmpty(parsed.Error))
+                state.errors.Add("Node " + node + " (Formula): " + parsed.Error);
+
+            NFLFormulaExpression expression = parsed.Expression;
+            if (expression == null) expression = new NFLFormulaVariable("x");
+            if (!CompileFormulaExpression(state, graph, node, position, expression, out result)) return false;
+            state.cachedNodes[key] = result;
+            return true;
+        }
+
+        private static bool CompileFormulaExpression(CompileState state, NFLGraph graph, int node,
+            uint position, NFLFormulaExpression expression, out uint result)
+        {
+            if (expression is NFLFormulaConstant constant)
+            {
+                result = EmitConstant(state, constant.Value);
+                return true;
+            }
+            if (expression is NFLFormulaVariable variable)
+                return TryCompileInput(state, graph, node, variable.Name, position, out result);
+            if (expression is NFLFormulaOperation operation)
+            {
+                if (!CompileFormulaExpression(state, graph, node, position, operation.Left, out uint left))
+                {
+                    result = 0u;
+                    return false;
+                }
+                if (operation.Right == null)
+                {
+                    result = Emit(state, operation.Opcode, new[] { left }, Vector4.zero);
+                    return true;
+                }
+                if (!CompileFormulaExpression(state, graph, node, position, operation.Right, out uint right))
+                {
+                    result = 0u;
+                    return false;
+                }
+                if (operation.Third != null)
+                {
+                    if (!CompileFormulaExpression(state, graph, node, position, operation.Third, out uint third))
+                    {
+                        result = 0u;
+                        return false;
+                    }
+                    result = Emit(state, operation.Opcode, new[] { left, right, third }, Vector4.zero);
+                    return true;
+                }
+                result = Emit(state, operation.Opcode, new[] { left, right }, Vector4.zero);
+                return true;
+            }
+            result = 0u;
+            return false;
+        }
 
         private static bool CompileUnary(CompileState state, NFLGraph graph, int node, uint position,
             string input, NFLRegisterOpcode opcode, CompileKey key, out uint result) =>
@@ -300,15 +382,30 @@ namespace WorldFlow.Noise
                 result = 0u;
                 return false;
             }
-            return EmitNodeInputs(state, graph, node, position, new[] { position, seed },
+            if (!TryCompileInput(state, graph, node, "Scale", position, out uint scale))
+            {
+                result = 0u;
+                return false;
+            }
+            uint scaledPosition = Emit(state, NFLRegisterOpcode.ScaleDomainPosition,
+                new[] { position, scale }, Vector4.zero);
+            return EmitNodeInputs(state, graph, node, position, new[] { scaledPosition, seed },
                 NFLRegisterOpcode.HexTile, Vector4.zero, key, out result);
         }
 
-        private static bool CompileNoise3D(CompileState state, NFLGraph graph, int node, uint position,
-            CompileKey key, out uint result) =>
-            CompileInputs(state, graph, node, position, new[] { "Freq", "Seed" },
-                NFLRegisterOpcode.Noise3D, Vector4.zero, key, out result,
-                prefixOperands: new[] { position });
+        private static bool CompileHexBump(CompileState state, NFLGraph graph, int node, uint position,
+            CompileKey key, out uint result)
+        {
+            if (!TryCompileInput(state, graph, node, "Scale", position, out uint scale))
+            {
+                result = 0u;
+                return false;
+            }
+            uint scaledPosition = Emit(state, NFLRegisterOpcode.ScaleDomainPosition,
+                new[] { position, scale }, Vector4.zero);
+            return EmitNodeInputs(state, graph, node, position, new[] { scaledPosition },
+                NFLRegisterOpcode.HexBump, Vector4.zero, key, out result);
+        }
 
         private static bool CompileFractal(CompileState state, NFLGraph graph, int node, uint position,
             CompileKey key, out uint result)
@@ -317,7 +414,7 @@ namespace WorldFlow.Noise
             return CompileInputs(state, graph, node, position,
                 new[] { "Seed", "Octaves", "Lacunarity", "Persistence", "Scale" },
                 NFLRegisterOpcode.Fractal,
-                new Vector4((float)fractal.fractal, (float)NOISE_FLOW_BASIS_SIMPLEX,
+                new Vector4((float)fractal.fractal, (float)fractal.basis,
                     (float)fractal.interp, 0f), key, out result,
                 prefixOperands: new[] { position });
         }
@@ -381,17 +478,36 @@ namespace WorldFlow.Noise
             result = 0u;
             object model = graph.GetNode(targetNode)?.model;
             MemberInfo inputMember = GetPortMember(model?.GetType(), inputName, PortDirection.Input);
-            if (inputMember == null) return false;
             for (int i = 0; i < graph.Connections.Count; i++)
             {
                 GraphConnection connection = graph.Connections[i];
                 if (connection.targetNode != targetNode || !string.Equals(connection.inputName,
                     inputName, StringComparison.OrdinalIgnoreCase)) continue;
-                return TryCompileNode(state, graph, connection.sourceNode, connection.outputName,
-                    position, out result);
+                if (!TryCompileNode(state, graph, connection.sourceNode, connection.outputName,
+                    position, out result)) return false;
+                if (inputMember != null && GetMemberType(inputMember) == typeof(Vector3))
+                {
+                    object sourceModel = graph.GetNode(connection.sourceNode)?.model;
+                    MemberInfo outputMember = GetPortMember(sourceModel?.GetType(),
+                        connection.outputName, PortDirection.Output);
+                    if (outputMember != null && GetMemberType(outputMember) == typeof(float))
+                        result = Emit(state, NFLRegisterOpcode.BroadcastVector3,
+                            new[] { result }, Vector4.zero);
+                }
+                return true;
             }
-            result = EmitConstant(state, ReadMember(inputMember, model));
-            return true;
+            if (inputMember != null)
+            {
+                result = EmitConstant(state, ReadMember(inputMember, model));
+                return true;
+            }
+            if (model is NFLGraphNodes.FormulaNode)
+            {
+                result = EmitConstant(state,
+                    ((NFLGraphNodes.FormulaNode)model).GetVariableDefault(inputName));
+                return true;
+            }
+            return false;
         }
 
         private static bool EmitNodeInputs(CompileState state, NFLGraph graph, int node, uint position,
@@ -449,12 +565,13 @@ namespace WorldFlow.Noise
             state.errors.Add(error);
         }
 
-        private static Port? FindOutputPort(List<Port> ports)
+        private static Port FindOutputPort(List<Port> ports)
         {
             for (int i = 0; i < ports.Count; i++)
-                if (ports[i].direction == PortDirection.Output && ports[i].isResult) return ports[i];
+                if (ports[i] != null && ports[i].direction == PortDirection.Output && ports[i].isResult)
+                    return ports[i];
             for (int i = 0; i < ports.Count; i++)
-                if (ports[i].direction == PortDirection.Output) return ports[i];
+                if (ports[i] != null && ports[i].direction == PortDirection.Output) return ports[i];
             return null;
         }
 
@@ -476,6 +593,10 @@ namespace WorldFlow.Noise
 
         private static object ReadMember(MemberInfo member, object model) => member is FieldInfo field
             ? field.GetValue(model) : member is PropertyInfo property ? property.GetValue(model) : null;
+
+        private static Type GetMemberType(MemberInfo member) => member is FieldInfo field
+            ? field.FieldType : member is PropertyInfo property ? property.PropertyType : null;
+
         private static bool IsResult(MemberInfo member) => member.IsDefined(typeof(ResultAttribute), true);
 
         private static NFLRegisterValueType GetValueType(string typeName)
@@ -486,7 +607,6 @@ namespace WorldFlow.Noise
             return NFLRegisterValueType.Float;
         }
 
-        private const uint NOISE_FLOW_BASIS_SIMPLEX = 2u;
     }
 
     public class NFLGraphRegisterGpuProgram : IDisposable

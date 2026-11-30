@@ -23,6 +23,20 @@ namespace WorldFlow.Noise.Graph
         public Color outOfBoundsNegative = new Color(0.05f, 0.12f, 0.85f, 1f);
         public Color outOfBoundsPositive = new Color(0.9f, 0.12f, 0.04f, 1f);
 
+        public override bool CanConvertPortType(string outputType, string inputType) =>
+            outputType == "float" && inputType == nameof(Vector3);
+
+        public override bool TryConvertPortValue(object value, Type inputType, out object convertedValue)
+        {
+            if (inputType == typeof(Vector3) && value is float scalar)
+            {
+                convertedValue = new Vector3(scalar, scalar, scalar);
+                return true;
+            }
+            convertedValue = null;
+            return false;
+        }
+
         private static Gradient CreateDefaultGradient()
         {
             var gradient = new Gradient();
@@ -53,7 +67,7 @@ namespace WorldFlow.Noise.Graph
         [Serializable, GraphNode("Add", Category = "Math")]
         public class AddNode
         {
-            [Input("A")] public float a;
+            [Input("A", true)] public float a;
             [Input("B")] public float b;
             [Output("Value"), Result] public float value;
 
@@ -61,12 +75,5 @@ namespace WorldFlow.Noise.Graph
             public void Evaluate() => value = a + b;
         }
 
-        [Serializable, GraphNode("Noise3D", Category = "Noise")]
-        public class Noise3DNode
-        {
-            [Input("Freq")] public float freq = 1f;
-            [Input] public int seed;
-            [Output, Result] public float value;
-        }
     }
 }

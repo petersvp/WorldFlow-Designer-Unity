@@ -1,6 +1,7 @@
 using System;
 using PiDev.NodeGraph;
 using UnityEngine;
+using WorldFlow.Noise.Graph;
 
 namespace WorldFlow.Noise
 {
@@ -15,7 +16,8 @@ namespace WorldFlow.Noise
     public enum NFLCellularMode
     {
         Distance = 0,
-        Voronoi = 1
+        Voronoi = 1,
+        DistanceToEdge = 2
     }
 
     public enum NFLCellularDistance
@@ -35,28 +37,109 @@ namespace WorldFlow.Noise
         HybridMulti = 4
     }
 
+    public enum NFLFractalBasis
+    {
+        Value = 0,
+        Gradient = 1,
+        Simplex = 2,
+        GradVal = 3
+    }
+
     [GraphScope("NoiseFlow.Graph")]
     public class NFLGraphNodes
     {
         [Serializable]
         public abstract class NFLFloatUnaryNode
         {
-            [Input("Value")] public float value;
+            [Input("Value", true)] public float value;
             [Output("Value"), Result] public float result;
         }
 
         [Serializable]
         public abstract class NFLFloatBinaryNode
         {
-            [Input("A")] public float a;
+            [Input("A", true)] public float a;
             [Input("B")] public float b;
             [Output("Value"), Result] public float result;
+        }
+
+        [Serializable, GraphNode("Formula", Category = "Math"), NodeSize(240f, 0f)]
+        public class FormulaNode : INodeCustomPropertySource
+        {
+            [Serializable]
+            public class VariableDefault
+            {
+                public string name;
+                public float value;
+            }
+
+            [SerializeField, TextArea(1, 3), NodeHideLabel] public string expression = "x*1";
+            [SerializeField, HideInInspector] public System.Collections.Generic.List<VariableDefault> variableDefaults =
+                new System.Collections.Generic.List<VariableDefault>();
+            [Output("Value"), Result] public float result;
+
+            public float GetVariableDefault(string name)
+            {
+                if (variableDefaults != null)
+                    foreach (VariableDefault entry in variableDefaults)
+                        if (entry != null && string.Equals(entry.name, name, StringComparison.OrdinalIgnoreCase))
+                            return entry.value;
+                return 0f;
+            }
+
+            private void SetVariableDefault(string name, float value)
+            {
+                if (variableDefaults == null) variableDefaults = new System.Collections.Generic.List<VariableDefault>();
+                foreach (VariableDefault entry in variableDefaults)
+                    if (entry != null && string.Equals(entry.name, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        entry.value = value;
+                        return;
+                    }
+                variableDefaults.Add(new VariableDefault { name = name, value = value });
+            }
+
+            public void GetCustomProperties(System.Collections.Generic.List<NodeCustomProperty> properties)
+            {
+                NFLFormulaParseResult parsed = NFLFormulaParser.Parse(expression);
+                bool hasX = false;
+                foreach (string variable in parsed.Variables)
+                {
+                    bool isX = string.Equals(variable, "x", StringComparison.OrdinalIgnoreCase);
+                    hasX |= isX;
+                    AddVariableProperty(properties, variable);
+                }
+                if (!hasX) AddVariableProperty(properties, "x");
+            }
+
+            private void AddVariableProperty(System.Collections.Generic.List<NodeCustomProperty> properties,
+                string name)
+            {
+                properties.Add(new NodeCustomProperty(name, typeof(float), GetVariableDefault(name),
+                    value => SetVariableDefault(name, (float)value), portName: name,
+                    portDirection: PortDirection.Input));
+            }
+
+            [NodePorts]
+            public void GetPorts(System.Collections.Generic.List<Port> ports)
+            {
+                NFLFormulaParseResult parsed = NFLFormulaParser.Parse(expression);
+                bool hasX = false;
+                foreach (string variable in parsed.Variables)
+                {
+                    bool isX = string.Equals(variable, "x", StringComparison.OrdinalIgnoreCase);
+                    hasX |= isX;
+                    ports.Add(new Port(variable, PortDirection.Input, "float",
+                        defaultConnection: isX));
+                }
+                if (!hasX) ports.Add(new Port("x", PortDirection.Input, "float", defaultConnection: true));
+            }
         }
 
         [Serializable]
         public abstract class NFLDomainTransformNode
         {
-            [Input("Value")] public float value;
+            [Input("Value", true)] public float value;
             [Output("Value"), Result] public float result;
         }
 
@@ -70,7 +153,7 @@ namespace WorldFlow.Noise
         public class SeederNode
         {
             [Input("Seed")] public int seed;
-            [Input("Offset")] public int offset;
+            [Input("Offset", true)] public int offset;
             [Output("Seed"), Result] public int result;
         }
 
@@ -117,6 +200,14 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("Max", Category = "Math")]
         public class MaxNode : NFLFloatBinaryNode { }
 
+        [Serializable, GraphNode("Modulus", Category = "Math")]
+        public class ModulusNode
+        {
+            [Input("Value", true)] public float value;
+            [Input("Modulus")] public float modulus = 1f;
+            [Output("Value"), Result] public float result;
+        }
+
         [Serializable, GraphNode("Abs", Category = "Math")]
         public class AbsNode : NFLFloatUnaryNode { }
 
@@ -144,7 +235,7 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("Blend", Category = "Mixing")]
         public class BlendNode
         {
-            [Input("Low")] public float low;
+            [Input("Low", true)] public float low;
             [Input("High")] public float high = 1f;
             [Input("Control")] public float control = 0.5f;
             [Output("Value"), Result] public float result;
@@ -153,10 +244,10 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("Select", Category = "Mixing")]
         public class SelectNode
         {
-            [Input("Low")] public float low;
+            [Input("Low", true)] public float low = -1f;
             [Input("High")] public float high = 1f;
             [Input("Control")] public float control;
-            [Input("Threshold")] public float threshold = 0.5f;
+            [Input("Threshold")] public float threshold;
             [Input("Falloff")] public float falloff;
             [Output("Value"), Result] public float result;
         }
@@ -216,11 +307,20 @@ namespace WorldFlow.Noise
             [Input("Axis")] public Vector3 axis = Vector3.up;
         }
 
+        [Serializable, GraphNode("ScaleOffset", Category = "Filters")]
+        public class ScaleOffsetNode
+        {
+            [Input("Value", true)] public float value;
+            [Input("Scale")] public float scale = 1f;
+            [Input("Offset")] public float offset;
+            [Output("Value"), Result] public float result;
+        }
+
         [Serializable, GraphNode("Clamp", Category = "Filters")]
         public class ClampNode
         {
-            [Input("Value")] public float value;
-            [Input("Low")] public float low;
+            [Input("Value", true)] public float value;
+            [Input("Low")] public float low = -1f;
             [Input("High")] public float high = 1f;
             [Output("Value"), Result] public float result;
         }
@@ -228,7 +328,7 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("Bias", Category = "Filters")]
         public class BiasNode
         {
-            [Input("Value")] public float value;
+            [Input("Value", true)] public float value;
             [Input("Bias")] public float bias = 0.5f;
             [Output("Value"), Result] public float result;
         }
@@ -236,7 +336,7 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("Gain", Category = "Filters")]
         public class GainNode
         {
-            [Input("Value")] public float value;
+            [Input("Value", true)] public float value;
             [Input("Gain")] public float gain = 0.5f;
             [Output("Value"), Result] public float result;
         }
@@ -244,19 +344,28 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("Tiers", Category = "Filters")]
         public class TiersNode
         {
-            [Input("Value")] public float value;
-            [Input("Tier Count")] public float tierCount = 4f;
+            [Input("Value", true)] public float value;
+            [Input("Tiers")] public float tierCount = 4f;
             [Output("Value"), Result] public float result;
         }
 
         [Serializable, GraphNode("SmoothTiers", Category = "Filters")]
         public class SmoothTiersNode : TiersNode { }
 
+        [Serializable, GraphNode("Terracing", Category = "Filters")]
+        public class TerracingNode
+        {
+            [Input("Value", true)] public float value;
+            [Input("Modulus")] public float modulus = 1f;
+            [Input("Strength")] public float strength = 1f;
+            [Output("Value"), Result] public float result;
+        }
+
         [Serializable, GraphNode("Sigmoid", Category = "Filters")]
         public class SigmoidNode
         {
-            [Input("Value")] public float value;
-            [Input("Center")] public float center = 0.5f;
+            [Input("Value", true)] public float value;
+            [Input("Center")] public float center;
             [Input("Ramp")] public float ramp = 0.25f;
             [Output("Value"), Result] public float result;
         }
@@ -294,7 +403,7 @@ namespace WorldFlow.Noise
         [Serializable]
         public abstract class NFLDerivativeNode
         {
-            [Input("Value")] public float value;
+            [Input("Value", true)] public float value;
             [Input("Spacing")] public float spacing = 1f;
             [Output("Derivative"), Result] public float derivative;
         }
@@ -303,6 +412,7 @@ namespace WorldFlow.Noise
         public class FractalNode
         {
             public NFLFractalType fractal = NFLFractalType.Fbm;
+            public NFLFractalBasis basis = NFLFractalBasis.Gradient;
             [Input("Seed")] public int seed;
             [Range(0, 64), Input("Octaves")] public int octaves = 4;
             [Input("Lacunarity")] public float lacunarity = 2f;
@@ -315,7 +425,7 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("Randomize", Category = "Fractal")]
         public class RandomizeNode
         {
-            [Input("Value")] public float value;
+            [Input("Value", true)] public float value;
             [Input("Seed")] public int seed;
             [Output("Value"), Result] public float result;
         }
@@ -323,8 +433,8 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("Step", Category = "Fractal")]
         public class StepNode
         {
-            [Input("Value")] public float value;
-            [Input("Control")] public float control = 0.5f;
+            [Input("Value", true)] public float value;
+            [Input("Control")] public float control;
             [Output("Value"), Result] public float result;
         }
 
@@ -340,8 +450,8 @@ namespace WorldFlow.Noise
         [Serializable]
         public abstract class NFLRangeFilterNode
         {
-            [Input("Value")] public float value;
-            [Input("Low")] public float low;
+            [Input("Value", true)] public float value;
+            [Input("Low")] public float low = -1f;
             [Input("High")] public float high = 1f;
             [Output("Value"), Result] public float result;
         }
@@ -349,8 +459,8 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("CurveSection", Category = "Fractal")]
         public class CurveSectionNode
         {
-            [Input("Control")] public float control;
-            [Input("T0")] public float t0;
+            [Input("Control", true)] public float control;
+            [Input("T0")] public float t0 = -1f;
             [Input("T1")] public float t1 = 1f;
             [Input("Value 0")] public float value0;
             [Input("Value 1")] public float value1 = 1f;
@@ -361,12 +471,14 @@ namespace WorldFlow.Noise
         public class HexTileNode
         {
             [Input("Seed")] public int seed;
+            [Input("Scale")] public float scale = 1f;
             [Output("Value"), Result] public float value;
         }
 
         [Serializable, GraphNode("HexBump", Category = "Fractal")]
         public class HexBumpNode
         {
+            [Input("Scale")] public float scale = 1f;
             [Output("Value"), Result] public float value;
         }
 
@@ -391,14 +503,14 @@ namespace WorldFlow.Noise
         [Serializable]
         public abstract class NFLExtractColorChannelNode
         {
-            [Input("Color")] public Color color = Color.white;
+            [Input("Color", true)] public Color color = Color.white;
             [Output("Value"), Result] public float value;
         }
 
         [Serializable, GraphNode("Grayscale", Category = "Color")]
         public class GrayscaleNode
         {
-            [Input("Value")] public float value;
+            [Input("Value", true)] public float value;
             [Output("Color"), Result] public Color color;
         }
 
@@ -417,7 +529,7 @@ namespace WorldFlow.Noise
         {
             [Input("Hue")] public float hue;
             [Input("Saturation")] public float saturation;
-            [Input("Value")] public float value;
+            [Input("Value", true)] public float value;
             [Input("Alpha")] public float alpha = 1f;
             [Output("Color"), Result] public Color color;
         }

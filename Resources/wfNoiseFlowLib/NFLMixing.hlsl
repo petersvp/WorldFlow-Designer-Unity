@@ -14,7 +14,7 @@ float4 NFLBlend(float4 low, float4 high, float control)
 float NFLSelect(float low, float high, float control, float threshold, float falloff)
 {
     [branch] if (falloff <= 0.0) return control < threshold ? low : high;
-    float t = saturate((control - (threshold - falloff)) / (2.0 * falloff));
+    float t = (control - (threshold - falloff)) / (2.0 * falloff);
     t = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
     return lerp(low, high, t);
 }
@@ -22,7 +22,7 @@ float NFLSelect(float low, float high, float control, float threshold, float fal
 float4 NFLSelect(float4 low, float4 high, float control, float threshold, float falloff)
 {
     [branch] if (falloff <= 0.0) return control < threshold ? low : high;
-    float t = saturate((control - (threshold - falloff)) / (2.0 * falloff));
+    float t = (control - (threshold - falloff)) / (2.0 * falloff);
     t = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
     return lerp(low, high, t);
 }

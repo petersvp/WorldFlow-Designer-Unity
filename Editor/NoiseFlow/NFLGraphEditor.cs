@@ -25,7 +25,9 @@ namespace WorldFlow.Noise.Graph.Editor
             previews?.Dispose();
             previews = new NoisePreviewCache(Repaint);
             var drawers = new NoiseGraphDrawerFactory(previews);
-            return new GraphEditorWidget(nodeDrawers: drawers);
+            var view = new NodeGraphView();
+            view.ConnectionDrawer.Settings.Width = 4f;
+            return new GraphEditorWidget(view, new NFLNodeMenu(), drawers);
         }
 
         protected override IGraphViewVisuals CreateVisuals(INodeGraph graph, NodeGraphView view) =>
@@ -45,6 +47,198 @@ namespace WorldFlow.Noise.Graph.Editor
         }
     }
 
+    internal class NFLNodeMenu : INodeMenu
+    {
+        private static readonly string[] CategoryOrder =
+            { "Fractal", "Sources", "Filters", "Mixing", "Math" };
+
+        public void Open(GraphEditorWidget host, Vector2 viewPosition, IReadOnlyList<GraphNodeType> types)
+        {
+            var ordered = new List<GraphNodeType>(types.Count);
+            foreach (string category in CategoryOrder)
+            {
+                if (category == "Math")
+                    for (int i = 0; i < types.Count; i++)
+                        if (types[i].category == category &&
+                            string.Equals(types[i].label, "Formula", StringComparison.OrdinalIgnoreCase))
+                            ordered.Add(Copy(types[i]));
+
+                for (int i = 0; i < types.Count; i++)
+                {
+                    GraphNodeType entry = Copy(types[i]);
+                    if (entry.category != category || category == "Math" &&
+                        string.Equals(entry.label, "Formula", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (category == "Fractal") entry.category = "Fractals";
+                    else if (category == "Sources") entry.category = "Basis Sources";
+                    entry.label = GetDisplayLabel(entry.label);
+                    ordered.Add(entry);
+                }
+            }
+            host.OpenPopupAtMouse(new NFLNodePickerPopup(ordered,
+                type => host.CreateNode(type, viewPosition), host.CancelNodeCreation));
+        }
+
+        private static GraphNodeType Copy(GraphNodeType entry) => new GraphNodeType
+        {
+            typeName = entry.typeName,
+            label = entry.label,
+            category = entry.category
+        };
+
+        private static string GetDisplayLabel(string label)
+        {
+            switch (label)
+            {
+                case "ValueBasis": return "Value";
+                case "GradientBasis": return "Gradient";
+                case "GradValBasis": return "Gradient Value";
+                case "SimplexBasis": return "Simplex";
+                case "CellularBasis": return "Cellular";
+                default: return label;
+            }
+        }
+    }
+
+    internal class NFLNodePickerPopup : PopupWindowContent
+    {
+        private readonly IReadOnlyList<GraphNodeType> entries;
+        private readonly List<GraphNodeType> matches = new List<GraphNodeType>();
+        private readonly Action<GraphNodeType> choose;
+        private readonly Action cancel;
+        private string query = string.Empty;
+        private Vector2 scroll;
+        private int selected;
+        private bool focusSearch = true;
+        private bool chosen;
+
+        public NFLNodePickerPopup(IReadOnlyList<GraphNodeType> entries,
+            Action<GraphNodeType> choose, Action cancel)
+        {
+            this.entries = entries;
+            this.choose = choose;
+            this.cancel = cancel;
+        }
+
+        public override Vector2 GetWindowSize() => new Vector2(390f, 460f);
+
+        public override void OnGUI(Rect rect)
+        {
+            Event evt = Event.current;
+            if (evt.type == EventType.KeyDown && evt.keyCode == KeyCode.Escape)
+            {
+                evt.Use();
+                editorWindow.Close();
+                return;
+            }
+
+            GUILayout.BeginHorizontal(EditorStyles.toolbar);
+            GUI.SetNextControlName("NFLNodeSearch");
+            EditorGUI.BeginChangeCheck();
+            query = GUILayout.TextField(query, EditorStyles.toolbarSearchField);
+            if (EditorGUI.EndChangeCheck()) { selected = 0; scroll = Vector2.zero; }
+            GUILayout.EndHorizontal();
+            if (focusSearch && evt.type == EventType.Repaint)
+            {
+                GUI.FocusControl("NFLNodeSearch");
+                focusSearch = false;
+            }
+
+            matches.Clear();
+            foreach (GraphNodeType entry in entries)
+            {
+                string text = entry.category + "/" + (entry.label ?? entry.typeName);
+                if (text.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                    matches.Add(entry);
+            }
+
+            bool searching = !string.IsNullOrEmpty(query);
+            if (searching && evt.type == EventType.KeyDown)
+            {
+                if (matches.Count > 0 && (evt.keyCode == KeyCode.DownArrow || evt.keyCode == KeyCode.UpArrow))
+                {
+                    selected = (selected + (evt.keyCode == KeyCode.DownArrow ? 1 : matches.Count - 1)) % matches.Count;
+                    scroll.y = Mathf.Max(0f, selected * 24f - 240f);
+                    evt.Use();
+                }
+                else if (matches.Count > 0 && evt.keyCode == KeyCode.Return)
+                {
+                    Select(matches[selected]);
+                    evt.Use();
+                    return;
+                }
+            }
+
+            scroll = EditorGUILayout.BeginScrollView(scroll);
+            if (searching)
+            {
+                for (int i = 0; i < matches.Count; i++)
+                {
+                    GraphNodeType entry = matches[i];
+                    Rect row = GUILayoutUtility.GetRect(0f, 24f, GUILayout.ExpandWidth(true));
+                    if (i == selected) EditorGUI.DrawRect(row, GUI.skin.settings.selectionColor);
+                    string label = string.IsNullOrEmpty(entry.category) ? entry.label :
+                        entry.category + "/" + entry.label;
+                    GUI.Label(new Rect(row.x + 8f, row.y, row.width - 16f, row.height), label ?? entry.typeName);
+                    if (evt.type == EventType.MouseMove && row.Contains(evt.mousePosition)) selected = i;
+                    if (evt.type == EventType.MouseDown && evt.button == 0 && row.Contains(evt.mousePosition))
+                    {
+                        Select(entry);
+                        evt.Use();
+                        break;
+                    }
+                }
+                if (matches.Count == 0)
+                    GUILayout.Label("No matching nodes", EditorStyles.centeredGreyMiniLabel);
+                if (evt.type == EventType.MouseMove || evt.type == EventType.KeyDown) editorWindow.Repaint();
+            }
+            else DrawCategoryGrid();
+            EditorGUILayout.EndScrollView();
+        }
+
+        private void DrawCategoryGrid()
+        {
+            int index = 0;
+            while (index < entries.Count)
+            {
+                string category = entries[index].category;
+                EditorGUILayout.LabelField(category, EditorStyles.boldLabel);
+                while (index < entries.Count && entries[index].category == category)
+                {
+                    EditorGUILayout.BeginHorizontal();
+                    for (int column = 0; column < 3; column++)
+                    {
+                        if (index < entries.Count && entries[index].category == category)
+                        {
+                            GraphNodeType entry = entries[index++];
+                            if (GUILayout.Button(entry.label, GUILayout.Height(22f)))
+                            {
+                                Select(entry);
+                                Event.current.Use();
+                                break;
+                            }
+                        }
+                        else GUILayout.Label(string.Empty, GUILayout.ExpandWidth(true));
+                    }
+                    EditorGUILayout.EndHorizontal();
+                    if (chosen) return;
+                }
+                EditorGUILayout.Space(2f);
+            }
+        }
+
+        private void Select(GraphNodeType entry)
+        {
+            chosen = true;
+            choose?.Invoke(entry);
+            editorWindow.Close();
+        }
+
+        public override void OnClose()
+        {
+            if (!chosen) cancel?.Invoke();
+        }
+    }
+
     internal class NoiseGraphVisuals : IGraphViewVisuals, IGraphBodyPortLayout,
         IInspectorNodePropertySource, IDisposable
     {
@@ -61,6 +255,13 @@ namespace WorldFlow.Noise.Graph.Editor
             this.view = view;
             this.previews = previews;
             this.graph = graph;
+            view.NodeDoubleClicked += ActivateBackgroundNode;
+        }
+
+        private void ActivateBackgroundNode(int index)
+        {
+            if (graph == null || index < 0 || index >= graph.NodeCount) return;
+            lastBackgroundNode = index;
         }
 
         public void DrawBackground(Rect canvas)
@@ -79,14 +280,6 @@ namespace WorldFlow.Noise.Graph.Editor
 
             if (Event.current.type != EventType.Repaint) return;
             previews.SyncGradientLut(graph);
-            if (view.SelectedNodes.Count == 1)
-            {
-                foreach (int selectedNode in view.SelectedNodes)
-                {
-                    lastBackgroundNode = selectedNode;
-                    break;
-                }
-            }
             if (!graph.useBackgroundPreview || lastBackgroundNode < 0) return;
             previews.DrawBackgroundPreview(lastBackgroundNode, canvas, view, graph);
         }
@@ -119,6 +312,7 @@ namespace WorldFlow.Noise.Graph.Editor
 
         public void Dispose()
         {
+            view.NodeDoubleClicked -= ActivateBackgroundNode;
             (inner as IDisposable)?.Dispose();
         }
     }
@@ -128,7 +322,11 @@ namespace WorldFlow.Noise.Graph.Editor
         internal const int PreviewSize = 144;
         private readonly NoisePreviewCache previews;
 
-        public NoiseGraphDrawerFactory(NoisePreviewCache previews) { this.previews = previews; }
+        public NoiseGraphDrawerFactory(NoisePreviewCache previews)
+        {
+            this.previews = previews;
+            Settings.Width = 160f;
+        }
 
         public override INodeDrawer Create(NodeGraphView owner, IGraphNodeData node, int index,
             IReadOnlyList<PortState> ports, IGraphViewVisuals visuals)

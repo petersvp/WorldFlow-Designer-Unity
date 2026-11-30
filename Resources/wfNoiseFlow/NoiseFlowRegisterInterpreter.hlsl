@@ -10,6 +10,7 @@
 #define NFL_REG_OP_SUBTRACT 11u
 #define NFL_REG_OP_MULTIPLY 12u
 #define NFL_REG_OP_DIVIDE 13u
+#define NFL_REG_OP_MODULUS 110u
 #define NFL_REG_OP_MIN 14u
 #define NFL_REG_OP_MAX 15u
 #define NFL_REG_OP_ABS 16u
@@ -27,6 +28,8 @@
 #define NFL_REG_OP_GAIN 52u
 #define NFL_REG_OP_TIERS 53u
 #define NFL_REG_OP_SMOOTH_TIERS 54u
+#define NFL_REG_OP_TERRACING 111u
+#define NFL_REG_OP_BROADCAST_VECTOR3 112u
 #define NFL_REG_OP_SIGMOID 55u
 #define NFL_REG_OP_RADIAL 56u
 #define NFL_REG_OP_COORDINATE_X 57u
@@ -124,6 +127,9 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
             case NFL_REG_OP_DIVIDE:
                 a = NFL_REG_READ(0u); b = NFL_REG_READ(1u);
                 _RegisterValues[registerBase + destination] = NFLDivide(a, b); break;
+            case NFL_REG_OP_MODULUS:
+                a = NFL_REG_READ(0u); b = NFL_REG_READ(1u);
+                _RegisterValues[registerBase + destination] = NFLModulus(a.x, b.x); break;
             case NFL_REG_OP_MIN:
                 a = NFL_REG_READ(0u); b = NFL_REG_READ(1u);
                 _RegisterValues[registerBase + destination] = NFLMin(a, b); break;
@@ -152,6 +158,12 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
             case NFL_REG_OP_GAIN: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = NFLGain(b.x, a.x); break;
             case NFL_REG_OP_TIERS: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = NFLTiers(a.x, b.x); break;
             case NFL_REG_OP_SMOOTH_TIERS: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = NFLSmoothTiers(a.x, b.x); break;
+            case NFL_REG_OP_TERRACING:
+                a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u);
+                _RegisterValues[registerBase + destination] = NFLTerracing(a.x, b.x, c.x); break;
+            case NFL_REG_OP_BROADCAST_VECTOR3:
+                a = NFL_REG_READ(0u);
+                _RegisterValues[registerBase + destination] = float4(a.x, a.x, a.x, 0.0); break;
             case NFL_REG_OP_SIGMOID: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u); _RegisterValues[registerBase + destination] = NFLSigmoid(a.x, b.x, c.x); break;
             case NFL_REG_OP_RADIAL:
                 a = NFL_REG_READ(0u);
@@ -197,12 +209,10 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
                 a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u);
                 d = NFL_REG_READ(3u); e = NFL_REG_READ(4u); float4 scale = NFL_REG_READ(5u);
                 float lacunarity = d.x;
-                float amplitudeLacunarity = max(abs(lacunarity), 1.000001);
                 uint octaveCount = min((uint)max(0.0, round(c.x)), 64u);
                 uint seed = NFLRegisterSeed(b.x);
-                float h = -log(max(e.x, 1e-6)) / log(amplitudeLacunarity);
                 NFLFractalAccumulator fractal = NFLFractalBegin((uint)parameters.x,
-                    amplitudeLacunarity, h, 2.0, 1.0);
+                    lacunarity, e.x);
                 float3 octavePosition = NFLScaleDomain3D(a.xyz, scale.x);
                 [loop] for (uint octave = 0u; octave < octaveCount; octave++)
                 {
@@ -214,7 +224,7 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
                     NFLFractalAccumulate(fractal, octaveSample);
                     octavePosition *= lacunarity;
                 }
-                _RegisterValues[registerBase + destination] = NFLFractalFinishClamped(fractal);
+                _RegisterValues[registerBase + destination] = NFLFractalFinishRaw(fractal);
                 break;
             }
             case NFL_REG_OP_RANDOMIZE: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = a.x * NoiseFlowHashToSignedFloat(NoiseFlowHash(NFLRegisterSeed(b.x))); break;
