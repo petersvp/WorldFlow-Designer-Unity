@@ -71,6 +71,11 @@
 
 #define NFL_REG_READ(index) _RegisterValues[registerBase + _RegisterOperands[(uint)command.z + (index)]]
 
+uint NFLRegisterSeed(float seedValue)
+{
+    return asuint((int)round(seedValue));
+}
+
 StructuredBuffer<float4> _RegisterInstructions;
 StructuredBuffer<float4> _RegisterParameters;
 StructuredBuffer<uint> _RegisterOperands;
@@ -166,7 +171,7 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
             case NFL_REG_OP_BASIS_SIMPLEX:
             case NFL_REG_OP_BASIS_CELLULAR:
             {
-                a = NFL_REG_READ(0u); b = NFL_REG_READ(1u);
+                a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u);
                 uint basis = opcode == NFL_REG_OP_BASIS_VALUE ? NOISE_FLOW_BASIS_VALUE :
                     opcode == NFL_REG_OP_BASIS_GRADIENT ? NOISE_FLOW_BASIS_GRADIENT :
                     opcode == NFL_REG_OP_BASIS_GRADVAL ? NOISE_FLOW_BASIS_GRADVAL :
@@ -174,32 +179,31 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
                 uint cellularMode = opcode == NFL_REG_OP_BASIS_CELLULAR ? (uint)parameters.y : 0u;
                 uint distanceFunction = opcode == NFL_REG_OP_BASIS_CELLULAR ? (uint)parameters.z : NOISE_FLOW_CELL_EUCLIDEAN;
                 uint interpolation = opcode == NFL_REG_OP_BASIS_CELLULAR ? 0u : (uint)parameters.x;
-                float basisScale = opcode == NFL_REG_OP_BASIS_CELLULAR ? parameters.w : parameters.y;
-                scaledPosition = NFLScaleDomain3D(a.xyz, basisScale);
+                scaledPosition = NFLScaleDomain3D(a.xyz, c.x);
                 _RegisterValues[registerBase + destination] = dimension == 2u
-                    ? NoiseFlowSampleBasis2D(scaledPosition.xy, basis, (uint)b.x, interpolation, cellularMode, distanceFunction)
-                    : NoiseFlowSampleBasis3D(scaledPosition, basis, (uint)b.x, interpolation, cellularMode, distanceFunction);
+                    ? NoiseFlowSampleBasis2D(scaledPosition.xy, basis, NFLRegisterSeed(b.x), interpolation, cellularMode, distanceFunction)
+                    : NoiseFlowSampleBasis3D(scaledPosition, basis, NFLRegisterSeed(b.x), interpolation, cellularMode, distanceFunction);
                 break;
             }
             case NFL_REG_OP_NOISE_3D:
                 a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u);
                 scaledPosition = a.xyz * b.x;
                 _RegisterValues[registerBase + destination] = dimension == 2u
-                    ? NFLBasisFbm2D(scaledPosition.xy, (uint)c.x, NOISE_FLOW_BASIS_SIMPLEX, NOISE_FLOW_INTERP_QUINTIC, 1u, 1.0, 2.0, 0.5)
-                    : NFLBasisFbm3D(scaledPosition, (uint)c.x, NOISE_FLOW_BASIS_SIMPLEX, NOISE_FLOW_INTERP_QUINTIC, 1u, 1.0, 2.0, 0.5);
+                    ? NFLBasisFbm2D(scaledPosition.xy, NFLRegisterSeed(c.x), NOISE_FLOW_BASIS_SIMPLEX, NOISE_FLOW_INTERP_QUINTIC, 1u, 1.0, 2.0, 0.5)
+                    : NFLBasisFbm3D(scaledPosition, NFLRegisterSeed(c.x), NOISE_FLOW_BASIS_SIMPLEX, NOISE_FLOW_INTERP_QUINTIC, 1u, 1.0, 2.0, 0.5);
                 break;
             case NFL_REG_OP_FRACTAL:
             {
                 a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u);
-                d = NFL_REG_READ(3u); e = NFL_REG_READ(4u); float4 persistence = NFL_REG_READ(5u);
-                float frequency = d.x;
-                float lacunarity = max(e.x, 1.000001);
+                d = NFL_REG_READ(3u); e = NFL_REG_READ(4u); float4 scale = NFL_REG_READ(5u);
+                float lacunarity = d.x;
+                float amplitudeLacunarity = max(abs(lacunarity), 1.000001);
                 uint octaveCount = min((uint)max(0.0, round(c.x)), 64u);
-                uint seed = (uint)b.x;
-                float h = -log(max(persistence.x, 1e-6)) / log(lacunarity);
+                uint seed = NFLRegisterSeed(b.x);
+                float h = -log(max(e.x, 1e-6)) / log(amplitudeLacunarity);
                 NFLFractalAccumulator fractal = NFLFractalBegin((uint)parameters.x,
-                    lacunarity, h, 2.0, 1.0);
-                float3 octavePosition = NFLScaleDomain3D(a.xyz, parameters.w) * frequency;
+                    amplitudeLacunarity, h, 2.0, 1.0);
+                float3 octavePosition = NFLScaleDomain3D(a.xyz, scale.x);
                 [loop] for (uint octave = 0u; octave < octaveCount; octave++)
                 {
                     float octaveSample = dimension == 2u
@@ -213,7 +217,7 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
                 _RegisterValues[registerBase + destination] = NFLFractalFinishClamped(fractal);
                 break;
             }
-            case NFL_REG_OP_RANDOMIZE: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = a.x * NoiseFlowHashToSignedFloat(NoiseFlowHash((uint)b.x)); break;
+            case NFL_REG_OP_RANDOMIZE: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = a.x * NoiseFlowHashToSignedFloat(NoiseFlowHash(NFLRegisterSeed(b.x))); break;
             case NFL_REG_OP_STEP: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = NFLStep(a.x, b.x); break;
             case NFL_REG_OP_LINEAR_STEP:
             case NFL_REG_OP_SMOOTH_STEP:
@@ -225,9 +229,12 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
             case NFL_REG_OP_CURVE_SECTION:
                 a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u); d = NFL_REG_READ(3u); e = NFL_REG_READ(4u);
                 _RegisterValues[registerBase + destination] = NFLCurveSection(d.x, b.x, c.x, d.x, e.x, a.x); break;
-            case NFL_REG_OP_HEX_TILE: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = NFLHexTile(a.xy, (uint)b.x); break;
+            case NFL_REG_OP_HEX_TILE: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = NFLHexTile(a.xy, NFLRegisterSeed(b.x)); break;
             case NFL_REG_OP_HEX_BUMP: a = NFL_REG_READ(0u); _RegisterValues[registerBase + destination] = NFLHexBump(a.xy); break;
-            case NFL_REG_OP_SEEDER: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = (uint)a.x + (uint)b.x; break;
+            case NFL_REG_OP_SEEDER:
+                a = NFL_REG_READ(0u); b = NFL_REG_READ(1u);
+                _RegisterValues[registerBase + destination] = asint(asuint((int)round(a.x)) +
+                    asuint((int)round(b.x))); break;
             case NFL_REG_OP_COMBINE_RGBA: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u); d = NFL_REG_READ(3u); _RegisterValues[registerBase + destination] = NFLColor(a.x, b.x, c.x, d.x); break;
             case NFL_REG_OP_EXTRACT_RED: a = NFL_REG_READ(0u); _RegisterValues[registerBase + destination] = NFLExtractRed(a); break;
             case NFL_REG_OP_EXTRACT_GREEN: a = NFL_REG_READ(0u); _RegisterValues[registerBase + destination] = NFLExtractGreen(a); break;

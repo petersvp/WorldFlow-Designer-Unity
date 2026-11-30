@@ -266,28 +266,30 @@ namespace WorldFlow.Noise
         private static bool CompileBasis(CompileState state, NFLGraph graph, int node, uint position,
             NFLRegisterOpcode opcode, CompileKey key, out uint result)
         {
-            if (!TryCompileInput(state, graph, node, "Seed", position, out uint seed))
+            if (!TryCompileInput(state, graph, node, "Seed", position, out uint seed) ||
+                !TryCompileInput(state, graph, node, "Scale", position, out uint scale))
             {
                 result = 0u;
                 return false;
             }
             NFLGraphNodes.NFLBasisNode basis = (NFLGraphNodes.NFLBasisNode)graph.GetNode(node).model;
-            return EmitNodeInputs(state, graph, node, position, new[] { position, seed }, opcode,
-                new Vector4((float)basis.interp, basis.scale, 0f, 0f), key, out result);
+            return EmitNodeInputs(state, graph, node, position, new[] { position, seed, scale }, opcode,
+                new Vector4((float)basis.interp, 0f, 0f, 0f), key, out result);
         }
 
         private static bool CompileCellular(CompileState state, NFLGraph graph, int node, uint position,
             CompileKey key, out uint result)
         {
-            if (!TryCompileInput(state, graph, node, "Seed", position, out uint seed))
+            if (!TryCompileInput(state, graph, node, "Seed", position, out uint seed) ||
+                !TryCompileInput(state, graph, node, "Scale", position, out uint scale))
             {
                 result = 0u;
                 return false;
             }
             NFLGraphNodes.CellularBasisNode basis = (NFLGraphNodes.CellularBasisNode)graph.GetNode(node).model;
-            return EmitNodeInputs(state, graph, node, position, new[] { position, seed },
+            return EmitNodeInputs(state, graph, node, position, new[] { position, seed, scale },
                 NFLRegisterOpcode.BasisCellular,
-                new Vector4(0f, (float)basis.mode, (float)basis.dist, basis.scale), key, out result);
+                new Vector4(0f, (float)basis.mode, (float)basis.dist, 0f), key, out result);
         }
 
         private static bool CompileHexTile(CompileState state, NFLGraph graph, int node, uint position,
@@ -313,10 +315,10 @@ namespace WorldFlow.Noise
         {
             NFLGraphNodes.FractalNode fractal = (NFLGraphNodes.FractalNode)graph.GetNode(node).model;
             return CompileInputs(state, graph, node, position,
-                new[] { "Seed", "Octaves", "Freq", "Lacunarity", "Persistence" },
+                new[] { "Seed", "Octaves", "Lacunarity", "Persistence", "Scale" },
                 NFLRegisterOpcode.Fractal,
-                new Vector4((float)fractal.fractalType, (float)NOISE_FLOW_BASIS_SIMPLEX,
-                    (float)fractal.interp, fractal.scale), key, out result,
+                new Vector4((float)fractal.fractal, (float)NOISE_FLOW_BASIS_SIMPLEX,
+                    (float)fractal.interp, 0f), key, out result,
                 prefixOperands: new[] { position });
         }
 

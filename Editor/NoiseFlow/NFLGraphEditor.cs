@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using UnityEditor;
 using UnityEditor.Callbacks;
 using UnityEngine;
-using UnityEngine.UIElements;
 using PiDev.NodeGraph;
 using PiDev.NodeGraph.Editor;
 using PiDev.NodeGraph.Editor.Views;
@@ -24,10 +23,13 @@ namespace WorldFlow.Noise.Graph.Editor
         protected override GraphEditorWidget CreateWidget()
         {
             previews?.Dispose();
-            previews = new NoisePreviewCache();
+            previews = new NoisePreviewCache(Repaint);
             var drawers = new NoiseGraphDrawerFactory(previews);
             return new GraphEditorWidget(nodeDrawers: drawers);
         }
+
+        protected override IGraphViewVisuals CreateVisuals(INodeGraph graph, NodeGraphView view) =>
+            new NoiseGraphVisuals(base.CreateVisuals(graph, view), view, previews, graph as NFLGraph);
 
         [MenuItem("Window/WorldFlow/Noise Graph")]
         public static void OpenWindow() => GetWindow<NFLGraphWindow>(typeof(SceneView)).Show();
@@ -43,6 +45,84 @@ namespace WorldFlow.Noise.Graph.Editor
         }
     }
 
+    internal class NoiseGraphVisuals : IGraphViewVisuals, IGraphBodyPortLayout,
+        IInspectorNodePropertySource, IDisposable
+    {
+        private readonly IGraphViewVisuals inner;
+        private readonly NodeGraphView view;
+        private readonly NoisePreviewCache previews;
+        private readonly NFLGraph graph;
+        private int lastBackgroundNode = -1;
+
+        public NoiseGraphVisuals(IGraphViewVisuals inner, NodeGraphView view,
+            NoisePreviewCache previews, NFLGraph graph)
+        {
+            this.inner = inner;
+            this.view = view;
+            this.previews = previews;
+            this.graph = graph;
+        }
+
+        public void DrawBackground(Rect canvas)
+        {
+            inner.DrawBackground(canvas);
+            if (graph == null) return;
+            Color minorGrid = graph.gridColor;
+            Color majorGrid = graph.gridMajorColor;
+            minorGrid.a *= graph.gridOpacity;
+            majorGrid.a *= graph.gridOpacity;
+            view.GridColor = minorGrid;
+            view.GridMajorColor = majorGrid;
+            view.GridSpacing = graph.gridSpacing;
+            view.GridLineWidth = graph.gridLineWidth;
+            view.GridMajorEvery = graph.gridMajorEvery;
+
+            if (Event.current.type != EventType.Repaint) return;
+            previews.SyncGradientLut(graph);
+            if (view.SelectedNodes.Count == 1)
+            {
+                foreach (int selectedNode in view.SelectedNodes)
+                {
+                    lastBackgroundNode = selectedNode;
+                    break;
+                }
+            }
+            if (!graph.useBackgroundPreview || lastBackgroundNode < 0) return;
+            previews.DrawBackgroundPreview(lastBackgroundNode, canvas, view, graph);
+        }
+
+        public float GetNodeBodyHeight(IGraphNodeData node, int index) =>
+            inner.GetNodeBodyHeight(node, index);
+
+        public void DrawNodeBody(IGraphNodeData node, int index, Rect bodyRect) =>
+            inner.DrawNodeBody(node, index, bodyRect);
+
+        public Color GetConnectionColor(GraphConnection connection, bool unresolved) =>
+            inner.GetConnectionColor(connection, unresolved);
+
+        public bool TryGetPortRow(IGraphNodeData node, int index, Port port, out float offsetY)
+        {
+            if (inner is IGraphBodyPortLayout layout)
+                return layout.TryGetPortRow(node, index, port, out offsetY);
+            offsetY = 0f;
+            return false;
+        }
+
+        public SerializedProperty GetNodeBodyRoot(int index) =>
+            ((IInspectorNodePropertySource)inner).GetNodeBodyRoot(index);
+
+        public void DrawNodeProperty(Rect rect, SerializedProperty property, IGraphNodeData node,
+            int index) => ((IInspectorNodePropertySource)inner).DrawNodeProperty(rect, property, node, index);
+
+        public void CommitNodeBody(int index) =>
+            ((IInspectorNodePropertySource)inner).CommitNodeBody(index);
+
+        public void Dispose()
+        {
+            (inner as IDisposable)?.Dispose();
+        }
+    }
+
     internal class NoiseGraphDrawerFactory : InspectorNodeDrawerFactory
     {
         internal const int PreviewSize = 144;
@@ -53,9 +133,8 @@ namespace WorldFlow.Noise.Graph.Editor
         public override INodeDrawer Create(NodeGraphView owner, IGraphNodeData node, int index,
             IReadOnlyList<PortState> ports, IGraphViewVisuals visuals)
         {
-            InspectorNodeDrawer drawer = node.model is NFLGraphNodes.FractalNode
-                ? new FractalNodeDrawer(owner, node, index, ports, visuals, Settings, previews)
-                : new NoiseGraphNodeDrawer(owner, node, index, ports, visuals, Settings, previews);
+            InspectorNodeDrawer drawer = new NoiseGraphNodeDrawer(owner, node, index, ports,
+                visuals, Settings, previews);
             if (index == 0) previews.Prepare(owner.Graph as NFLGraph);
             drawer.BeforePropertiesHeight = PreviewSize;
             ConfigureDrawer?.Invoke(drawer);
@@ -109,61 +188,6 @@ namespace WorldFlow.Noise.Graph.Editor
         }
     }
 
-    internal class FractalNodeDrawer : NoiseGraphNodeDrawer
-    {
-        private static readonly string[] FractalLabels =
-        {
-            "fBm", "Ridged Multi", "Billow", "Multi", "Hybrid Multi"
-        };
-
-        private static readonly string[] FractalMenuLabels =
-        {
-            "fBm (Fractal Brownian Motion)",
-            "Ridged Multi (Ridged Multifractal)",
-            "Billow (Billow Fractal)",
-            "Multi (Multiplicative Fractal)",
-            "Hybrid Multi (Hybrid Multifractal)"
-        };
-
-        private readonly NodeGraphView owner;
-
-        public FractalNodeDrawer(NodeGraphView owner, IGraphNodeData node, int index,
-            IReadOnlyList<PortState> ports, IGraphViewVisuals visuals, NodeDrawerSettings settings,
-            NoisePreviewCache previews)
-            : base(owner, node, index, ports, visuals, settings, previews)
-        {
-            this.owner = owner;
-            SetPropertyDrawer("fractalType", DrawFractalType);
-        }
-
-        private void DrawFractalType(Rect rect, SerializedProperty property)
-        {
-            int selected = Mathf.Clamp(property.intValue, 0, FractalLabels.Length - 1);
-            Vector2 mouseScreenPosition = GUIUtility.GUIToScreenPoint(Event.current.mousePosition);
-            if (!GUI.Button(rect, FractalLabels[selected], EditorStyles.popup)) return;
-
-            SerializedObject serializedObject = property.serializedObject;
-            string propertyPath = property.propertyPath;
-            var menu = new GenericMenu();
-            for (int i = 0; i < FractalLabels.Length; i++)
-            {
-                int value = i;
-                menu.AddItem(new GUIContent(FractalMenuLabels[i]), selected == i, () =>
-                {
-                    serializedObject.Update();
-                    SerializedProperty target = serializedObject.FindProperty(propertyPath);
-                    if (target == null) return;
-                    target.intValue = value;
-                    serializedObject.ApplyModifiedProperties();
-                    InvalidateGraphPreview();
-                    EditorWindow window = EditorWindow.focusedWindow;
-                    if (window != null) window.Repaint();
-                });
-            }
-            owner.QueuePopupAtScreenPosition?.Invoke(menu, mouseScreenPosition);
-        }
-    }
-
     internal class NoisePreviewCache : IDisposable
     {
         private const int PreviewSize = 144;
@@ -172,19 +196,49 @@ namespace WorldFlow.Noise.Graph.Editor
         private const int PreviewDimension = 3;
         private const float PreviewScale = 4f;
         private const float PreviewSlice = 0f;
+        private const int GradientLutSize = 512;
         private RenderTexture[] previewTextures;
+        private RenderTexture backgroundTexture;
         private bool[] previewDirty;
         private NFLGraphRegisterGpuProgram program;
+        private NFLGraph preparedGraph;
         private ComputeShader previewShader;
+        private Texture2D gradientLutTexture;
+        private readonly Action requestRepaint;
         private int outputCount;
         private NFLGraph pendingGraph;
+        private bool startupRefreshScheduled;
+        private bool backgroundStateCached;
+        private int backgroundProgramIndex;
+        private int backgroundWidth;
+        private int backgroundHeight;
+        private int backgroundGradientHash;
+        private int gradientLutHash = int.MinValue;
+        private Vector2 backgroundViewportSize;
+        private Vector2 backgroundPan;
+        private float backgroundZoom;
+        private float backgroundRenderScale;
+        private float backgroundOpacity;
+
+        public NoisePreviewCache(Action requestRepaint)
+        {
+            this.requestRepaint = requestRepaint;
+        }
 
         public void Dispose()
         {
+            EditorApplication.delayCall -= RefreshAfterStartupDraw;
             pendingGraph = null;
             program?.Dispose();
             program = null;
+            preparedGraph = null;
             ReleasePreviewTextures();
+            ReleaseBackgroundTexture();
+            if (gradientLutTexture != null)
+            {
+                UnityEngine.Object.DestroyImmediate(gradientLutTexture);
+                gradientLutTexture = null;
+            }
         }
 
         private void ReleasePreviewTextures()
@@ -209,9 +263,11 @@ namespace WorldFlow.Noise.Graph.Editor
             program = null;
             outputCount = 0;
             ReleasePreviewTextures();
+            backgroundStateCached = false;
             if (graph == null) return;
 
             NFLGraphRegisterBytecode bytecode = NFLGraphRegisterCompiler.Compile(graph);
+            preparedGraph = graph;
             outputCount = bytecode.ProgramCount;
             if (outputCount == 0) return;
             program = new NFLGraphRegisterGpuProgram(bytecode);
@@ -224,12 +280,52 @@ namespace WorldFlow.Noise.Graph.Editor
 
         public void DrawPreview(int outputIndex, Rect rect)
         {
-            if (pendingGraph != null) Prepare(pendingGraph);
-            if (outputIndex < 0 || outputIndex >= outputCount || previewTextures == null ||
-                !SystemInfo.supportsComputeShaders) return;
-            if (previewShader == null)
-                previewShader = Resources.Load<ComputeShader>("wfNoiseFlow/NoiseFlowRegisterPreview");
-            if (previewShader == null) return;
+            RenderTexture texture = GetPreviewTexture(outputIndex);
+            if (texture == null) return;
+            GUI.DrawTexture(rect, texture, ScaleMode.ScaleToFit, false);
+        }
+
+        public void DrawBackgroundPreview(int outputIndex, Rect viewport, NodeGraphView view,
+            NFLGraph graph)
+        {
+            if (graph == null || !EnsureReady() || outputIndex < 0 || outputIndex >= outputCount) return;
+            float pixelsPerPoint = EditorGUIUtility.pixelsPerPoint;
+            float renderScale = Mathf.Clamp01(graph.backgroundPreviewRenderScale);
+            int width = Mathf.Clamp(Mathf.RoundToInt(viewport.width * pixelsPerPoint * renderScale),
+                1, SystemInfo.maxTextureSize);
+            int height = Mathf.Clamp(Mathf.RoundToInt(viewport.height * pixelsPerPoint * renderScale),
+                1, SystemInfo.maxTextureSize);
+            EnsureBackgroundTexture(width, height);
+            if (backgroundTexture == null || !backgroundTexture.IsCreated()) return;
+
+            int lutHash = UpdateGradientLut(graph);
+            bool changed = !backgroundStateCached || backgroundProgramIndex != outputIndex ||
+                backgroundWidth != width || backgroundHeight != height ||
+                backgroundViewportSize.x != viewport.width || backgroundViewportSize.y != viewport.height ||
+                backgroundPan.x != view.Pan.x || backgroundPan.y != view.Pan.y ||
+                backgroundZoom != view.Zoom || backgroundRenderScale != renderScale ||
+                backgroundOpacity != graph.backgroundOpacity || backgroundGradientHash != lutHash;
+            if (changed)
+            {
+                DispatchBackground(outputIndex, width, height, viewport.size, view, graph);
+                backgroundProgramIndex = outputIndex;
+                backgroundWidth = width;
+                backgroundHeight = height;
+                backgroundViewportSize = viewport.size;
+                backgroundPan = view.Pan;
+                backgroundZoom = view.Zoom;
+                backgroundRenderScale = renderScale;
+                backgroundOpacity = graph.backgroundOpacity;
+                backgroundGradientHash = lutHash;
+                backgroundStateCached = true;
+            }
+            GUI.DrawTexture(viewport, backgroundTexture, ScaleMode.StretchToFill, true);
+        }
+
+        private RenderTexture GetPreviewTexture(int outputIndex)
+        {
+            if (!EnsureReady() || outputIndex < 0 || outputIndex >= outputCount || previewTextures == null)
+                return null;
             RenderTexture texture = previewTextures[outputIndex];
             if (texture == null)
             {
@@ -237,21 +333,163 @@ namespace WorldFlow.Noise.Graph.Editor
                     RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
                 {
                     enableRandomWrite = true,
-                    wrapMode = TextureWrapMode.Clamp,
+                    wrapMode = TextureWrapMode.Repeat,
                     hideFlags = HideFlags.HideAndDontSave,
                     name = "NoiseFlow Node Preview " + outputIndex
                 };
-                texture.Create();
                 previewTextures[outputIndex] = texture;
             }
+            if (!texture.IsCreated() && !texture.Create()) return null;
             if (previewDirty[outputIndex]) DispatchPreview(outputIndex);
-            GUI.DrawTexture(rect, texture, ScaleMode.ScaleToFit, false);
+            return texture;
+        }
+
+        private bool EnsureReady()
+        {
+            if (!startupRefreshScheduled)
+            {
+                startupRefreshScheduled = true;
+                EditorApplication.delayCall += RefreshAfterStartupDraw;
+            }
+            if (pendingGraph != null) Prepare(pendingGraph);
+            if (program == null || outputCount == 0 || !SystemInfo.supportsComputeShaders) return false;
+            if (previewShader == null)
+                previewShader = Resources.Load<ComputeShader>("wfNoiseFlow/NoiseFlowRegisterPreview");
+            return previewShader != null;
+        }
+
+        private void EnsureBackgroundTexture(int width, int height)
+        {
+            if (backgroundTexture != null && backgroundTexture.width == width &&
+                backgroundTexture.height == height && backgroundTexture.IsCreated()) return;
+            ReleaseBackgroundTexture();
+            backgroundTexture = new RenderTexture(width, height, 0,
+                RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
+            {
+                enableRandomWrite = true,
+                filterMode = FilterMode.Bilinear,
+                wrapMode = TextureWrapMode.Clamp,
+                hideFlags = HideFlags.HideAndDontSave,
+                name = "NoiseFlow Graph Background"
+            };
+            backgroundTexture.Create();
+            backgroundStateCached = false;
+        }
+
+        private void ReleaseBackgroundTexture()
+        {
+            if (backgroundTexture == null) return;
+            backgroundTexture.Release();
+            UnityEngine.Object.DestroyImmediate(backgroundTexture);
+            backgroundTexture = null;
+        }
+
+        private int UpdateGradientLut(NFLGraph graph)
+        {
+            int hash = GradientSettingsHash(graph);
+            if (gradientLutTexture == null)
+            {
+                gradientLutTexture = new Texture2D(GradientLutSize, 1, TextureFormat.RGBA32,
+                    false, true)
+                {
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp,
+                    hideFlags = HideFlags.HideAndDontSave,
+                    name = "NoiseFlow Gradient LUT"
+                };
+                gradientLutHash = int.MinValue;
+            }
+            if (gradientLutHash == hash) return hash;
+
+            var pixels = new Color[GradientLutSize];
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                float t = i / (float)(pixels.Length - 1);
+                pixels[i] = graph.useGradientLUT && graph.gradientLut != null
+                    ? graph.gradientLut.Evaluate(t) : new Color(t, t, t, 1f);
+            }
+            if (graph.showOutOfBounds)
+            {
+                pixels[0] = graph.outOfBoundsNegative;
+                pixels[pixels.Length - 1] = graph.outOfBoundsPositive;
+            }
+            gradientLutTexture.SetPixels(pixels);
+            gradientLutTexture.Apply(false, false);
+            gradientLutHash = hash;
+            backgroundStateCached = false;
+            if (previewDirty != null)
+                for (int i = 0; i < previewDirty.Length; i++) previewDirty[i] = true;
+            return hash;
+        }
+
+        public void SyncGradientLut(NFLGraph graph)
+        {
+            if (graph != null) UpdateGradientLut(graph);
+        }
+
+        private static int GradientSettingsHash(NFLGraph graph)
+        {
+            unchecked
+            {
+                int hash = graph.useGradientLUT ? 1 : 0;
+                hash = hash * 397 ^ (graph.showOutOfBounds ? 1 : 0);
+                hash = hash * 397 ^ graph.outOfBoundsNegative.GetHashCode();
+                hash = hash * 397 ^ graph.outOfBoundsPositive.GetHashCode();
+                if (graph.gradientLut == null) return hash;
+                GradientColorKey[] colorKeys = graph.gradientLut.colorKeys;
+                for (int i = 0; i < colorKeys.Length; i++)
+                {
+                    hash = hash * 397 ^ colorKeys[i].color.GetHashCode();
+                    hash = hash * 397 ^ colorKeys[i].time.GetHashCode();
+                }
+                GradientAlphaKey[] alphaKeys = graph.gradientLut.alphaKeys;
+                for (int i = 0; i < alphaKeys.Length; i++)
+                {
+                    hash = hash * 397 ^ alphaKeys[i].alpha.GetHashCode();
+                    hash = hash * 397 ^ alphaKeys[i].time.GetHashCode();
+                }
+                return hash;
+            }
+        }
+
+        private void DispatchBackground(int outputIndex, int width, int height,
+            Vector2 viewportSize, NodeGraphView view, NFLGraph graph)
+        {
+            int kernel = previewShader.FindKernel("PreviewBackground");
+            program.Bind(previewShader, kernel, width * height);
+            previewShader.SetTexture(kernel, "_BackgroundTexture", backgroundTexture);
+            previewShader.SetTexture(kernel, "_GradientLUT", gradientLutTexture);
+            previewShader.SetInt("_ProgramIndex", outputIndex);
+            previewShader.SetInt("_BackgroundWidth", width);
+            previewShader.SetInt("_BackgroundHeight", height);
+            previewShader.SetVector("_BackgroundViewportSize",
+                new Vector4(viewportSize.x, viewportSize.y, 0f, 0f));
+            previewShader.SetVector("_BackgroundPan", new Vector4(view.Pan.x, view.Pan.y, 0f, 0f));
+            previewShader.SetFloat("_BackgroundZoom", view.Zoom);
+            previewShader.SetFloat("_BackgroundDomainScale", PreviewScale * 2f / PreviewSize);
+            previewShader.SetFloat("_BackgroundOpacity", graph.backgroundOpacity);
+            previewShader.SetFloat("_PreviewSlice", PreviewSlice);
+            previewShader.SetInt("_CoordinateDimension", PreviewDimension);
+            previewShader.Dispatch(kernel,
+                (width + PreviewThreadsX - 1) / PreviewThreadsX,
+                (height + PreviewThreadsY - 1) / PreviewThreadsY, 1);
+        }
+
+        private void RefreshAfterStartupDraw()
+        {
+            backgroundStateCached = false;
+            if (previewDirty == null) return;
+            for (int i = 0; i < previewDirty.Length; i++) previewDirty[i] = true;
+            requestRepaint?.Invoke();
         }
 
         private void DispatchPreview(int outputIndex)
         {
+            if (previewTextures[outputIndex] == null || !previewTextures[outputIndex].IsCreated()) return;
+            if (preparedGraph != null) UpdateGradientLut(preparedGraph);
             int kernel = previewShader.FindKernel("PreviewGraph");
             program.Bind(previewShader, kernel, PreviewSize * PreviewSize);
+            previewShader.SetTexture(kernel, "_GradientLUT", gradientLutTexture);
             previewShader.SetInt("_ProgramIndex", outputIndex);
             previewShader.SetInt("_PreviewSize", PreviewSize);
             previewShader.SetInt("_CoordinateDimension", PreviewDimension);
@@ -266,10 +504,14 @@ namespace WorldFlow.Noise.Graph.Editor
     }
 
     [CustomEditor(typeof(NFLGraph))]
-    public class NFLGraphAssetInspector : UnityEditor.Editor
+    public class NFLGraphAssetInspector : SerializableGraphAssetInspector
     {
-        public override VisualElement CreateInspectorGUI() =>
-            new Button(() => NFLGraphWindow.Open((NFLGraph)target)) { text = "Open Noise Graph" };
+        protected override string EditGraphButtonText => "Open Noise Graph";
+
+        protected override void OpenGraph()
+        {
+            if (target is NFLGraph graph && graph != null) NFLGraphWindow.Open(graph);
+        }
     }
 
     public static class NFLGraphAssetOpen

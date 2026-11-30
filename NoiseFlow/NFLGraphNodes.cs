@@ -78,7 +78,7 @@ namespace WorldFlow.Noise
         public abstract class NFLBasisNode
         {
             [Input("Seed")] public int seed;
-            public float scale = 1f;
+            [Input("Scale")] public float scale = 1f;
             public NFLNoiseInterpolation interp = NFLNoiseInterpolation.Quintic;
             [Output("Value"), Result] public float value;
         }
@@ -302,13 +302,12 @@ namespace WorldFlow.Noise
         [Serializable, GraphNode("Fractal", Category = "Fractal")]
         public class FractalNode
         {
-            public NFLFractalType fractalType = NFLFractalType.Fbm;
+            public NFLFractalType fractal = NFLFractalType.Fbm;
             [Input("Seed")] public int seed;
-            [Input("Octaves")] public int octaves = 4;
-            [Input("Freq")] public float freq = 1f;
+            [Range(0, 64), Input("Octaves")] public int octaves = 4;
             [Input("Lacunarity")] public float lacunarity = 2f;
             [Input("Persistence")] public float persistence = 0.5f;
-            public float scale = 1f;
+            [Input("Scale")] public float scale = 1f;
             public NFLNoiseInterpolation interp = NFLNoiseInterpolation.Quintic;
             [Output("Value"), Result] public float value;
         }

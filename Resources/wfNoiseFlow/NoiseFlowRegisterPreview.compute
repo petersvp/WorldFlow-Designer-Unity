@@ -1,10 +1,20 @@
 #pragma kernel PreviewGraph
+#pragma kernel PreviewBackground
 #include "Packages/com.pidev.worldflow/Resources/wfNoiseFlow/NoiseFlowRegisterInterpreter.hlsl"
 
 #define NFL_REGISTER_PREVIEW_THREADS_X 8u
 #define NFL_REGISTER_PREVIEW_THREADS_Y 8u
 
 RWTexture2D<unorm float4> _PreviewTexture;
+RWTexture2D<unorm float4> _BackgroundTexture;
+Texture2D<float4> _GradientLUT;
+uint _BackgroundWidth;
+uint _BackgroundHeight;
+float2 _BackgroundViewportSize;
+float2 _BackgroundPan;
+float _BackgroundZoom;
+float _BackgroundDomainScale;
+float _BackgroundOpacity;
 uint _PreviewSize;
 float _PreviewScale;
 float _PreviewSlice;
@@ -16,8 +26,8 @@ float4 ToRegisterPreviewColor(float4 value, uint outputType)
     [branch] if (outputType == 2u) return saturate(value);
     [branch] if (outputType == 1u)
         return float4(saturate(value.xyz * 0.5 + 0.5), 1.0);
-    float gray = saturate(value.x * 0.5 + 0.5);
-    return float4(gray, gray, gray, 1.0);
+    uint lutIndex = (uint)round(saturate(value.x * 0.5 + 0.5) * 511.0);
+    return _GradientLUT.Load(int3(lutIndex, 0, 0));
 }
 
 [numthreads(NFL_REGISTER_PREVIEW_THREADS_X, NFL_REGISTER_PREVIEW_THREADS_Y, 1)]
@@ -32,4 +42,23 @@ void PreviewGraph(uint3 id : SV_DispatchThreadID)
         _CoordinateDimension, sampleIndex);
     uint outputType = (uint)_RegisterPrograms[_ProgramIndex].w;
     _PreviewTexture[id.xy] = ToRegisterPreviewColor(value, outputType);
+}
+
+[numthreads(NFL_REGISTER_PREVIEW_THREADS_X, NFL_REGISTER_PREVIEW_THREADS_Y, 1)]
+void PreviewBackground(uint3 id : SV_DispatchThreadID)
+{
+    [branch] if (id.x >= _BackgroundWidth || id.y >= _BackgroundHeight) return;
+    float2 uv = (float2(id.xy) + 0.5) / float2(_BackgroundWidth, _BackgroundHeight);
+    float2 canvasPosition = uv * _BackgroundViewportSize;
+    canvasPosition.y = _BackgroundViewportSize.y - canvasPosition.y;
+    float2 graphPosition = (canvasPosition - _BackgroundPan) / max(_BackgroundZoom, 0.0001);
+    float2 domainPosition = graphPosition * _BackgroundDomainScale;
+    float3 position = float3(domainPosition, _PreviewSlice);
+    uint sampleIndex = id.y * _BackgroundWidth + id.x;
+    float4 value = EvaluateRegisterProgram(_ProgramIndex, position,
+        _CoordinateDimension, sampleIndex);
+    uint lutIndex = (uint)round(saturate(value.x * 0.5 + 0.5) * 511.0);
+    float4 color = _GradientLUT.Load(int3(lutIndex, 0, 0));
+    color.a *= _BackgroundOpacity;
+    _BackgroundTexture[id.xy] = color;
 }
