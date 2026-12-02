@@ -52,7 +52,6 @@
 #define NFL_REG_OP_CURVE_SECTION 81u
 #define NFL_REG_OP_HEX_TILE 82u
 #define NFL_REG_OP_HEX_BUMP 83u
-#define NFL_REG_OP_SEEDER 84u
 #define NFL_REG_OP_EXTRACT_RED 91u
 #define NFL_REG_OP_EXTRACT_GREEN 92u
 #define NFL_REG_OP_EXTRACT_BLUE 93u
@@ -159,8 +158,8 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
             case NFL_REG_OP_TIERS: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = NFLTiers(a.x, b.x); break;
             case NFL_REG_OP_SMOOTH_TIERS: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = NFLSmoothTiers(a.x, b.x); break;
             case NFL_REG_OP_TERRACING:
-                a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u);
-                _RegisterValues[registerBase + destination] = NFLTerracing(a.x, b.x, c.x); break;
+                a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u); d = NFL_REG_READ(3u);
+                _RegisterValues[registerBase + destination] = NFLTerracing(a.x, b.x, c.x, d.x); break;
             case NFL_REG_OP_BROADCAST_VECTOR3:
                 a = NFL_REG_READ(0u);
                 _RegisterValues[registerBase + destination] = float4(a.x, a.x, a.x, 0.0); break;
@@ -241,10 +240,6 @@ float4 EvaluateRegisterProgram(uint programIndex, float3 position, uint dimensio
                 _RegisterValues[registerBase + destination] = NFLCurveSection(d.x, b.x, c.x, d.x, e.x, a.x); break;
             case NFL_REG_OP_HEX_TILE: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); _RegisterValues[registerBase + destination] = NFLHexTile(a.xy, NFLRegisterSeed(b.x)); break;
             case NFL_REG_OP_HEX_BUMP: a = NFL_REG_READ(0u); _RegisterValues[registerBase + destination] = NFLHexBump(a.xy); break;
-            case NFL_REG_OP_SEEDER:
-                a = NFL_REG_READ(0u); b = NFL_REG_READ(1u);
-                _RegisterValues[registerBase + destination] = asint(asuint((int)round(a.x)) +
-                    asuint((int)round(b.x))); break;
             case NFL_REG_OP_COMBINE_RGBA: a = NFL_REG_READ(0u); b = NFL_REG_READ(1u); c = NFL_REG_READ(2u); d = NFL_REG_READ(3u); _RegisterValues[registerBase + destination] = NFLColor(a.x, b.x, c.x, d.x); break;
             case NFL_REG_OP_EXTRACT_RED: a = NFL_REG_READ(0u); _RegisterValues[registerBase + destination] = NFLExtractRed(a); break;
             case NFL_REG_OP_EXTRACT_GREEN: a = NFL_REG_READ(0u); _RegisterValues[registerBase + destination] = NFLExtractGreen(a); break;

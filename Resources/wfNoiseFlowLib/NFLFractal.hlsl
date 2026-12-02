@@ -42,7 +42,8 @@ void NFLFractalAccumulate(inout NFLFractalAccumulator state, float source)
     [branch] if (state.octave > 0u)
     {
         amplitude = pow(abs(state.persistence), (float)state.octave);
-        [branch] if (state.persistence < 0.0 && (state.octave % 2u) != 0u)
+        [branch] if (state.type != NFL_FRACTAL_RIDGEDMULTI && state.persistence < 0.0 &&
+            (state.octave % 2u) != 0u)
             amplitude = -amplitude;
     }
     [branch] if (state.type == NFL_FRACTAL_FBM)
@@ -81,6 +82,7 @@ void NFLFractalAccumulate(inout NFLFractalAccumulator state, float source)
 
 float NFLFractalFinishRaw(NFLFractalAccumulator state)
 {
+    [branch] if (state.type == NFL_FRACTAL_RIDGEDMULTI) return state.value - 1.0;
     return state.value;
 }
 

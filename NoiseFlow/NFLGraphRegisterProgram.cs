@@ -20,7 +20,7 @@ namespace WorldFlow.Noise
         BasisValue = 70, BasisGradient = 71, BasisSimplex = 72, BasisCellular = 73,
         Noise3D = 74, Fractal = 75, Randomize = 76, Step = 77, LinearStep = 78,
         SmoothStep = 79, SmootherStep = 80, CurveSection = 81, HexTile = 82,
-        HexBump = 83, Seeder = 84, Color = 90, ExtractRed = 91, ExtractGreen = 92,
+        HexBump = 83, Color = 90, ExtractRed = 91, ExtractGreen = 92,
         ExtractBlue = 93, ExtractAlpha = 94, Grayscale = 95, CombineRGBA = 96,
         CombineHSVA = 97, BasisGradVal = 98,
         Position = 100, ScaleDomainPosition = 101, ScaleXPosition = 102,
@@ -122,6 +122,9 @@ namespace WorldFlow.Noise
                 }
 
                 uint position = Emit(state, NFLRegisterOpcode.Position, Array.Empty<uint>(), Vector4.zero);
+                uint graphScale = EmitConstant(state, graph.scale);
+                position = Emit(state, NFLRegisterOpcode.ScaleDomainPosition,
+                    new[] { position, graphScale }, Vector4.zero);
                 if (!TryCompileNode(state, graph, nodeIndex, output.name, position,
                     out uint outputRegister))
                 {
@@ -165,6 +168,13 @@ namespace WorldFlow.Noise
                 }
 
                 string type = model.GetType().Name;
+                if (type == "VariableNode")
+                {
+                    result = EmitConstant(state, graph.GetVariableValue(
+                        ((NFLGraphNodes.VariableNode)model).variableName));
+                    state.cachedNodes[key] = result;
+                    return true;
+                }
                 if (type == "FormulaNode") return CompileFormula(state, graph, nodeIndex, position, key, out result);
                 if (type == "AddNode") return CompileBinary(state, graph, nodeIndex, position, "A", "B", NFLRegisterOpcode.Add, key, out result);
                 if (type == "SubtractNode") return CompileBinary(state, graph, nodeIndex, position, "A", "B", NFLRegisterOpcode.Subtract, key, out result);
@@ -209,7 +219,7 @@ namespace WorldFlow.Noise
                 if (type == "TiersNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Tier Count" }, NFLRegisterOpcode.Tiers, Vector4.zero, key, out result);
                 if (type == "SmoothTiersNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Tier Count" }, NFLRegisterOpcode.SmoothTiers, Vector4.zero, key, out result);
                 if (type == "TerracingNode") return CompileInputs(state, graph, nodeIndex, position,
-                    new[] { "Value", "Modulus", "Strength" }, NFLRegisterOpcode.Terracing, Vector4.zero, key, out result);
+                    new[] { "Value", "Modulus", "Offset", "Strength" }, NFLRegisterOpcode.Terracing, Vector4.zero, key, out result);
                 if (type == "SigmoidNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Center", "Ramp" }, NFLRegisterOpcode.Sigmoid, Vector4.zero, key, out result);
                 if (type == "RadialNode") return EmitCached(state, NFLRegisterOpcode.Radial, new[] { position }, Vector4.zero, key, out result);
                 if (type == "XNode") return EmitCached(state, NFLRegisterOpcode.CoordinateX, new[] { position }, Vector4.zero, key, out result);
@@ -218,7 +228,6 @@ namespace WorldFlow.Noise
                 if (type == "DXNode") return CompileDerivative(state, graph, nodeIndex, position, NFLRegisterOpcode.DerivativeX, key, out result);
                 if (type == "DYNode") return CompileDerivative(state, graph, nodeIndex, position, NFLRegisterOpcode.DerivativeY, key, out result);
                 if (type == "DZNode") return CompileDerivative(state, graph, nodeIndex, position, NFLRegisterOpcode.DerivativeZ, key, out result);
-                if (type == "SeederNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Seed", "Offset" }, NFLRegisterOpcode.Seeder, Vector4.zero, key, out result);
                 if (type == "RandomizeNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Seed" }, NFLRegisterOpcode.Randomize, Vector4.zero, key, out result);
                 if (type == "StepNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Control" }, NFLRegisterOpcode.Step, Vector4.zero, key, out result);
                 if (type == "LinearStepNode") return CompileInputs(state, graph, nodeIndex, position, new[] { "Value", "Low", "High" }, NFLRegisterOpcode.LinearStep, Vector4.zero, key, out result);
@@ -494,11 +503,13 @@ namespace WorldFlow.Noise
                         result = Emit(state, NFLRegisterOpcode.BroadcastVector3,
                             new[] { result }, Vector4.zero);
                 }
+                result = AddGraphSeed(state, graph, inputName, inputMember, result);
                 return true;
             }
             if (inputMember != null)
             {
                 result = EmitConstant(state, ReadMember(inputMember, model));
+                result = AddGraphSeed(state, graph, inputName, inputMember, result);
                 return true;
             }
             if (model is NFLGraphNodes.FormulaNode)
@@ -508,6 +519,15 @@ namespace WorldFlow.Noise
                 return true;
             }
             return false;
+        }
+
+        private static uint AddGraphSeed(CompileState state, NFLGraph graph, string inputName,
+            MemberInfo inputMember, uint seed)
+        {
+            if (graph.seed == 0 || inputMember == null || GetMemberType(inputMember) != typeof(int) ||
+                !string.Equals(inputName, "Seed", StringComparison.OrdinalIgnoreCase)) return seed;
+            uint graphSeed = EmitConstant(state, graph.seed);
+            return Emit(state, NFLRegisterOpcode.Add, new[] { seed, graphSeed }, Vector4.zero);
         }
 
         private static bool EmitNodeInputs(CompileState state, NFLGraph graph, int node, uint position,
@@ -621,6 +641,7 @@ namespace WorldFlow.Noise
         private bool disposed;
 
         public int ProgramCount { get; }
+        public int RegisterCount => registerCount;
         public string[] Errors { get; }
 
         public NFLGraphRegisterGpuProgram(NFLGraphRegisterBytecode bytecode)
@@ -644,7 +665,11 @@ namespace WorldFlow.Noise
             int requiredCount = Mathf.Max(1, invocationCount * registerCount);
             if (registerValues == null || registerValues.count < requiredCount)
             {
-                registerValues?.Dispose();
+                if (registerValues != null)
+                {
+                    registerValues.Dispose();
+                    registerValues = null;
+                }
                 registerValues = new ComputeBuffer(requiredCount, Vector4Stride, ComputeBufferType.Structured);
             }
             shader.SetBuffer(kernel, "_RegisterInstructions", instructions);

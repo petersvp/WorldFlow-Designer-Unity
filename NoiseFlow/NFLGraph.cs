@@ -1,13 +1,29 @@
 using System;
+using System.Collections.Generic;
 using PiDev.NodeGraph;
 using UnityEngine;
+using WorldFlow.Noise;
 
 namespace WorldFlow.Noise.Graph
 {
+    [Serializable]
+    public class NFLGraphVariable
+    {
+        public string name = "Variable";
+        public float value;
+    }
+
     [CreateAssetMenu(fileName = "NoiseGraph", menuName = "WorldFlow/Noise Graph")]
     [GraphScope("NoiseFlow.Graph")]
     public class NFLGraph : SerializableGraphAsset
     {
+        public int seed;
+        public float scale = 1f;
+        [SerializeField, HideInInspector] public List<NFLGraphVariable> variables =
+            new List<NFLGraphVariable>();
+        [SerializeField, HideInInspector] public List<NFLGraphNodeResult> exposedResults =
+            new List<NFLGraphNodeResult>();
+
         public bool useBackgroundPreview = true;
         [Range(0f, 1f)] public float backgroundPreviewRenderScale = 1f;
         [Range(0f, 1f)] public float backgroundOpacity = 1f;
@@ -37,6 +53,131 @@ namespace WorldFlow.Noise.Graph
             return false;
         }
 
+        public float GetVariableValue(string variableName)
+        {
+            if (variables != null)
+                foreach (NFLGraphVariable variable in variables)
+                    if (variable != null && string.Equals(variable.name, variableName,
+                        StringComparison.OrdinalIgnoreCase)) return variable.value;
+            return 0f;
+        }
+
+        public int FindNodeIndex(string nodeId)
+        {
+            if (string.IsNullOrEmpty(nodeId)) return -1;
+            for (int i = 0; i < NodeCount; i++)
+            {
+                NFLGraphNodes.NFLGraphNode model = GetNode(i)?.model as NFLGraphNodes.NFLGraphNode;
+                if (model != null && string.Equals(model.nodeId, nodeId, StringComparison.Ordinal))
+                    return i;
+            }
+            return -1;
+        }
+
+        public NFLGraphNodeResult GetExposedResult(string nodeId)
+        {
+            if (exposedResults == null) return null;
+            foreach (NFLGraphNodeResult result in exposedResults)
+                if (result != null && string.Equals(result.NodeId, nodeId, StringComparison.Ordinal))
+                    return result;
+            return null;
+        }
+
+        public NFLGraphNodeResult GetExposedResult(int nodeIndex)
+        {
+            if (nodeIndex < 0 || nodeIndex >= NodeCount) return null;
+            NFLGraphNodes.NFLGraphNode model = GetNode(nodeIndex)?.model as NFLGraphNodes.NFLGraphNode;
+            return model == null ? null : GetExposedResult(model.nodeId);
+        }
+
+        public string EnsureNodeId(int nodeIndex)
+        {
+            if (nodeIndex < 0 || nodeIndex >= NodeCount) return null;
+            NFLGraphNodes.NFLGraphNode model = GetNode(nodeIndex)?.model as NFLGraphNodes.NFLGraphNode;
+            if (model == null) return null;
+            if (string.IsNullOrEmpty(model.nodeId)) model.nodeId = Guid.NewGuid().ToString("N");
+            return model.nodeId;
+        }
+
+        public void InvalidateExposedResultPrograms()
+        {
+            if (exposedResults == null) return;
+            foreach (NFLGraphNodeResult result in exposedResults)
+                if (result != null) result.InvalidateProgram();
+        }
+
+        public bool SynchronizeVariablesFromNodes()
+        {
+            var existingValues = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+            if (variables != null)
+                foreach (NFLGraphVariable variable in variables)
+                    if (variable != null && !string.IsNullOrWhiteSpace(variable.name) &&
+                        !existingValues.ContainsKey(variable.name))
+                        existingValues.Add(variable.name, variable.value);
+
+            var updated = new List<NFLGraphVariable>();
+            var definedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < NodeCount; i++)
+            {
+                NFLGraphNodes.VariableNode variableNode = GetNode(i)?.model as NFLGraphNodes.VariableNode;
+                string variableName = variableNode == null ? null : variableNode.variableName;
+                if (string.IsNullOrWhiteSpace(variableName) || !definedNames.Add(variableName)) continue;
+                float value = existingValues.TryGetValue(variableName, out float existingValue)
+                    ? existingValue : 0f;
+                updated.Add(new NFLGraphVariable { name = variableName, value = value });
+            }
+
+            bool changed = variables == null || variables.Count != updated.Count;
+            if (!changed)
+                for (int i = 0; i < updated.Count; i++)
+                    if (variables[i] == null ||
+                        !string.Equals(variables[i].name, updated[i].name, StringComparison.Ordinal) ||
+                        !Mathf.Approximately(variables[i].value, updated[i].value))
+                    {
+                        changed = true;
+                        break;
+                    }
+            if (changed) variables = updated;
+            return changed;
+        }
+
+        public override void CreateNode(string typeName, Vector2 position)
+        {
+            base.CreateNode(typeName, position);
+            SynchronizeVariablesFromNodes();
+            InvalidateExposedResultPrograms();
+        }
+
+        public override void DeleteNodes(IReadOnlyCollection<int> nodeIndices)
+        {
+            base.DeleteNodes(nodeIndices);
+            SynchronizeVariablesFromNodes();
+            InvalidateExposedResultPrograms();
+        }
+
+        public override void DuplicateNodes(IReadOnlyCollection<int> nodeIndices, Vector2 offset)
+        {
+            base.DuplicateNodes(nodeIndices, offset);
+            EnsureUniqueNodeIds();
+            SynchronizeVariablesFromNodes();
+            InvalidateExposedResultPrograms();
+        }
+
+        private void EnsureUniqueNodeIds()
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < NodeCount; i++)
+            {
+                NFLGraphNodes.NFLGraphNode model = GetNode(i)?.model as NFLGraphNodes.NFLGraphNode;
+                if (model == null) continue;
+                if (string.IsNullOrEmpty(model.nodeId) || !ids.Add(model.nodeId))
+                {
+                    model.nodeId = Guid.NewGuid().ToString("N");
+                    ids.Add(model.nodeId);
+                }
+            }
+        }
+
         private static Gradient CreateDefaultGradient()
         {
             var gradient = new Gradient();
@@ -59,13 +200,13 @@ namespace WorldFlow.Noise.Graph
         }
 
         [Serializable, GraphNode("Constant", Category = "Sources")]
-        public class ConstantNode
+        public class ConstantNode : NFLGraphNodes.NFLGraphNode
         {
             [Output("Value")] public float value;
         }
 
         [Serializable, GraphNode("Add", Category = "Math")]
-        public class AddNode
+        public class AddNode : NFLGraphNodes.NFLGraphNode
         {
             [Input("A", true)] public float a;
             [Input("B")] public float b;

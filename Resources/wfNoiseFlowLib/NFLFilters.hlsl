@@ -8,10 +8,10 @@ float NFLModulus(float value, float modulus)
     return fmod(value, modulus);
 }
 
-float NFLTerracing(float value, float modulus, float strength)
+float NFLTerracing(float value, float modulus, float offset, float strength)
 {
     [branch] if (modulus == 0.0) return value;
-    float terraced = round(value / modulus) * modulus;
+    float terraced = round((value - offset) / modulus) * modulus + offset;
     return lerp(value, terraced, strength);
 }
 
