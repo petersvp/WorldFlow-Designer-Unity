@@ -1,0 +1,72 @@
+#pragma kernel Render2D
+#pragma kernel Render3D
+#include "Packages/com.pidev.worldflow/Resources/wfNoiseFlow/NoiseFlowRegisterInterpreter.hlsl"
+
+#define NFL_REGISTER_TEXTURE_THREADS 64u
+
+RWTexture2D<float4> _Target2D;
+RWTexture3D<float4> _Target3D;
+uint _ElementStart;
+uint _ElementCount;
+uint _TargetWidth;
+uint _TargetHeight;
+uint _TargetDepth;
+uint _ProgramIndex;
+uint _CoordinateDimension;
+float3 _RenderOrigin;
+float3 _RenderScale;
+float3 _RenderRotationDegrees;
+
+float3 RotateTextureDomain(float3 point, float3 rotationDegrees)
+{
+    const float degreesToRadians = 0.017453292519943295;
+    float sx, cx, sy, cy, sz, cz;
+    sincos(rotationDegrees.x * degreesToRadians, sx, cx);
+    sincos(rotationDegrees.y * degreesToRadians, sy, cy);
+    sincos(rotationDegrees.z * degreesToRadians, sz, cz);
+    float3 rotatedX = float3(point.x, cx * point.y - sx * point.z,
+        sx * point.y + cx * point.z);
+    float3 rotatedY = float3(cy * rotatedX.x + sy * rotatedX.z, rotatedX.y,
+        -sy * rotatedX.x + cy * rotatedX.z);
+    return float3(cz * rotatedY.x - sz * rotatedY.y,
+        sz * rotatedY.x + cz * rotatedY.y, rotatedY.z);
+}
+
+[numthreads(NFL_REGISTER_TEXTURE_THREADS, 1, 1)]
+void Render2D(uint3 threadId : SV_DispatchThreadID)
+{
+    uint localIndex = threadId.x;
+    [branch] if (localIndex >= _ElementCount) return;
+    uint linearIndex = _ElementStart + localIndex;
+    uint total = _TargetWidth * _TargetHeight;
+    [branch] if (linearIndex >= total) return;
+    uint2 pixel = uint2(linearIndex % _TargetWidth, linearIndex / _TargetWidth);
+    float2 uv = (float2(pixel) + 0.5) / float2(_TargetWidth, _TargetHeight);
+    float2 localXY = (uv - 0.5) * _RenderScale.xy;
+    float3 position = _RenderOrigin + RotateTextureDomain(float3(localXY, 0.0),
+        _RenderRotationDegrees);
+    float4 value = EvaluateRegisterProgram(_ProgramIndex, position,
+        _CoordinateDimension, localIndex);
+    _Target2D[pixel] = value;
+}
+
+[numthreads(NFL_REGISTER_TEXTURE_THREADS, 1, 1)]
+void Render3D(uint3 threadId : SV_DispatchThreadID)
+{
+    uint localIndex = threadId.x;
+    [branch] if (localIndex >= _ElementCount) return;
+    uint linearIndex = _ElementStart + localIndex;
+    uint total = _TargetWidth * _TargetHeight * _TargetDepth;
+    [branch] if (linearIndex >= total) return;
+    uint sliceSize = _TargetWidth * _TargetHeight;
+    uint z = linearIndex / sliceSize;
+    uint remainder = linearIndex - z * sliceSize;
+    uint3 voxel = uint3(remainder % _TargetWidth, remainder / _TargetWidth, z);
+    float3 uvw = (float3(voxel) + 0.5) / float3(_TargetWidth, _TargetHeight, _TargetDepth);
+    float3 localPosition = (uvw - 0.5) * _RenderScale;
+    float3 position = _RenderOrigin + RotateTextureDomain(localPosition,
+        _RenderRotationDegrees);
+    float4 value = EvaluateRegisterProgram(_ProgramIndex, position,
+        _CoordinateDimension, localIndex);
+    _Target3D[voxel] = value;
+}

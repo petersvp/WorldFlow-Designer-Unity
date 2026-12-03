@@ -5,6 +5,7 @@
         "GUID:c25bb9ccb2956ca4b97abc084c5262d5",
         "GUID:21d1eb854b91ade49bc69a263d12bee2",
         "GUID:e43142fc3fec6554980dde6126631f1d",
+        "Unity.RenderPipelines.Universal.Runtime",
         "PiDev.NodeGraph",
         "PiDev.NodeGraph.Editor"
     ],

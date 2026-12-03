@@ -34,10 +34,28 @@ namespace WorldFlow.Noise.Graph.Editor
         protected override IGraphViewVisuals CreateVisuals(INodeGraph graph, NodeGraphView view) =>
             CreateNoiseVisuals(graph, view);
 
+        protected override NodeInspectorBinding GetNodeInspectorBinding(INodeGraph graph, int index)
+        {
+            NodeInspectorBinding binding = base.GetNodeInspectorBinding(graph, index);
+            NFLGraph noiseGraph = graph as NFLGraph;
+            if (binding == null || noiseGraph == null ||
+                !(graph.GetNode(index)?.model is NFLGraphNodes.NFLGraphNode model)) return binding;
+
+            bool wasExposed = model.exposeResult;
+            Action existingChanged = binding.Changed;
+            binding.Changed = () =>
+            {
+                existingChanged?.Invoke();
+                if (model.exposeResult == wasExposed) return;
+                wasExposed = model.exposeResult;
+                NFLGraphResultAssetSync.Synchronize(noiseGraph);
+            };
+            return binding;
+        }
+
         private IGraphViewVisuals CreateNoiseVisuals(INodeGraph graph, NodeGraphView view)
         {
             activeGraph = graph as NFLGraph;
-            NFLGraphResultAssetSync.Synchronize(activeGraph);
             return new NoiseGraphVisuals(base.CreateVisuals(graph, view), view, previews, activeGraph);
         }
 
@@ -360,7 +378,6 @@ namespace WorldFlow.Noise.Graph.Editor
                 if (graph != null)
                 {
                     if (graph.SynchronizeVariablesFromNodes()) EditorUtility.SetDirty(graph);
-                    NFLGraphResultAssetSync.Synchronize(graph);
                 }
                 previews.Prepare(graph);
             }
@@ -1088,10 +1105,7 @@ namespace WorldFlow.Noise.Graph.Editor
             EditorGUI.BeginChangeCheck();
             base.OnInspectorGUI();
             if (EditorGUI.EndChangeCheck() && target is NFLGraph graph && graph != null)
-            {
-                NFLGraphResultAssetSync.Synchronize(graph);
                 NFLGraphWindow.InvalidatePreviews(graph);
-            }
         }
 
         protected override void DrawBeforeDefaultInspector()
@@ -1115,21 +1129,24 @@ namespace WorldFlow.Noise.Graph.Editor
             NFLGraph graph = target as NFLGraph;
             if (graph == null) return;
             EditorGUILayout.LabelField("Exposed Node Results", EditorStyles.boldLabel);
-            bool foundExposableNode = false;
-            SerializedProperty nodes = serializedObject.FindProperty("nodes");
-            if (nodes == null || !nodes.isArray) return;
-            for (int i = 0; i < graph.NodeCount && i < nodes.arraySize; i++)
+            bool foundExposedResult = false;
+            if (graph.exposedResults != null)
             {
-                if (!(graph.GetNode(i)?.model is NFLGraphNodes.NFLGraphNode)) continue;
-                SerializedProperty nodeEntry = nodes.GetArrayElementAtIndex(i);
-                SerializedProperty model = nodeEntry.FindPropertyRelative("model");
-                SerializedProperty exposeResult = model?.FindPropertyRelative("exposeResult");
-                if (exposeResult == null) continue;
-                foundExposableNode = true;
-                EditorGUILayout.PropertyField(exposeResult, new GUIContent(graph.GetNode(i).title));
+                foreach (NFLGraphNodeResult result in graph.exposedResults)
+                {
+                    if (result == null) continue;
+                    int nodeIndex = graph.FindNodeIndex(result.NodeId);
+                    NFLGraphNodes.NFLGraphNode model = nodeIndex >= 0
+                        ? graph.GetNode(nodeIndex)?.model as NFLGraphNodes.NFLGraphNode
+                        : null;
+                    if (model == null || !model.exposeResult) continue;
+                    foundExposedResult = true;
+                    using (new EditorGUI.DisabledScope(true))
+                        EditorGUILayout.ObjectField(result.name, result, typeof(NFLGraphNodeResult), false);
+                }
             }
-            if (!foundExposableNode)
-                EditorGUILayout.LabelField("Add a non-Variable node to expose its result.",
+            if (!foundExposedResult)
+                EditorGUILayout.LabelField("Expose a node from its selection Inspector.",
                     EditorStyles.miniLabel);
             EditorGUILayout.Space();
         }

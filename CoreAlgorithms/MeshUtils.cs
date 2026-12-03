@@ -33,8 +33,10 @@ namespace WorldFlow
             var normals = new List<Vector3>(vertexCapacity);
             var tangents = new List<Vector4>(vertexCapacity);
             var colors = new List<Color32>(vertexCapacity);
-            var uvs = new List<Vector2>(vertexCapacity);
-            var submeshes = new Dictionary<uint, List<int>>();
+            var uvs = new List<Vector4>[8];
+            var uvDimensions = new int[8];
+            for (int channel = 0; channel < 8; channel++) uvs[channel] = new List<Vector4>(vertexCapacity);
+            var submeshes = new Dictionary<long, List<int>>();
 
             if (result.Quads != null)
             foreach (var quad in result.Quads)
@@ -51,33 +53,18 @@ namespace WorldFlow
                 var vertexTangent = new Vector4(tangent.x, tangent.y, tangent.z, handedness);
                 var color = new Color32((byte)(quad.color >> 24), (byte)(quad.color >> 16),
                     (byte)(quad.color >> 8), (byte)quad.color);
+                Vector3[] positions = { a, b, c, d };
+                MeshVertex[] corners = { quad.a, quad.b, quad.c, quad.d };
                 int first = vertices.Count;
-                vertices.Add(a);
-                vertices.Add(b);
-                vertices.Add(c);
-                vertices.Add(d);
                 for (int i = 0; i < 4; i++)
                 {
-                    normals.Add(normal);
-                    tangents.Add(vertexTangent);
-                    colors.Add(color);
+                    Vector2 uv = xFace ? new Vector2(positions[i].y, positions[i].z)
+                        : yFace ? new Vector2(positions[i].z, positions[i].x)
+                        : new Vector2(positions[i].x, positions[i].y);
+                    AppendVertex(corners[i], normal, vertexTangent, color, uv);
                 }
-                uvs.Add(xFace ? new Vector2(a.y, a.z) : yFace ? new Vector2(a.z, a.x) : new Vector2(a.x, a.y));
-                uvs.Add(xFace ? new Vector2(b.y, b.z) : yFace ? new Vector2(b.z, b.x) : new Vector2(b.x, b.y));
-                uvs.Add(xFace ? new Vector2(c.y, c.z) : yFace ? new Vector2(c.z, c.x) : new Vector2(c.x, c.y));
-                uvs.Add(xFace ? new Vector2(d.y, d.z) : yFace ? new Vector2(d.z, d.x) : new Vector2(d.x, d.y));
-
-                if (!submeshes.TryGetValue(quad.material, out var indices))
-                {
-                    indices = new List<int>();
-                    submeshes.Add(quad.material, indices);
-                }
-                indices.Add(first);
-                indices.Add(first + 1);
-                indices.Add(first + 2);
-                indices.Add(first);
-                indices.Add(first + 2);
-                indices.Add(first + 3);
+                AddIndices(submeshes, quad.submeshIndex, quad.material, first, first + 1, first + 2);
+                AddIndices(submeshes, quad.submeshIndex, quad.material, first, first + 2, first + 3);
             }
 
             foreach (var triangle in EnumerateTriangles(result))
@@ -94,26 +81,13 @@ namespace WorldFlow
                     var color = new Color32((byte)(triangle.color >> 24), (byte)(triangle.color >> 16),
                         (byte)(triangle.color >> 8), (byte)triangle.color);
                     int first = vertices.Count;
-                    vertices.Add(a);
-                    vertices.Add(b);
-                    vertices.Add(c);
-                    for (int i = 0; i < 3; i++)
-                    {
-                        normals.Add(normal);
-                        tangents.Add(vertexTangent);
-                        colors.Add(color);
-                    }
-                    uvs.Add(xFace ? new Vector2(a.y, a.z) : yFace ? new Vector2(a.z, a.x) : new Vector2(a.x, a.y));
-                    uvs.Add(xFace ? new Vector2(b.y, b.z) : yFace ? new Vector2(b.z, b.x) : new Vector2(b.x, b.y));
-                    uvs.Add(xFace ? new Vector2(c.y, c.z) : yFace ? new Vector2(c.z, c.x) : new Vector2(c.x, c.y));
-                    if (!submeshes.TryGetValue(triangle.material, out var indices))
-                    {
-                        indices = new List<int>();
-                        submeshes.Add(triangle.material, indices);
-                    }
-                    indices.Add(first);
-                    indices.Add(first + 1);
-                    indices.Add(first + 2);
+                    AppendVertex(triangle.a, normal, vertexTangent, color,
+                        xFace ? new Vector2(a.y, a.z) : yFace ? new Vector2(a.z, a.x) : new Vector2(a.x, a.y));
+                    AppendVertex(triangle.b, normal, vertexTangent, color,
+                        xFace ? new Vector2(b.y, b.z) : yFace ? new Vector2(b.z, b.x) : new Vector2(b.x, b.y));
+                    AppendVertex(triangle.c, normal, vertexTangent, color,
+                        xFace ? new Vector2(c.y, c.z) : yFace ? new Vector2(c.z, c.x) : new Vector2(c.x, c.y));
+                    AddIndices(submeshes, triangle.submeshIndex, triangle.material, first, first + 1, first + 2);
                 }
 
             var mesh = new Mesh { indexFormat = vertices.Count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16 };
@@ -121,15 +95,43 @@ namespace WorldFlow
             mesh.SetNormals(normals);
             mesh.SetTangents(tangents);
             mesh.SetColors(colors);
-            mesh.SetUVs(0, uvs);
+            for (int channel = 0; channel < 8; channel++)
+                SetUVChannel(mesh, channel, uvs[channel], uvDimensions[channel]);
             mesh.subMeshCount = submeshes.Count;
             materialIds = new uint[submeshes.Count];
-            submeshes.Keys.CopyTo(materialIds, 0);
-            Array.Sort(materialIds);
+            var submeshKeys = new List<long>(submeshes.Keys);
+            submeshKeys.Sort();
             for (int i = 0; i < materialIds.Length; i++)
-                mesh.SetIndices(submeshes[materialIds[i]], MeshTopology.Triangles, i, false);
+            {
+                materialIds[i] = (uint)submeshKeys[i];
+                mesh.SetIndices(submeshes[submeshKeys[i]], MeshTopology.Triangles, i, false);
+            }
             mesh.RecalculateBounds();
             return mesh;
+
+            void AppendVertex(MeshVertex vertex, Vector3 fallbackNormal, Vector4 fallbackTangent,
+                Color32 fallbackColor, Vector2 fallbackUV)
+            {
+                vertices.Add(vertex.position);
+                normals.Add((vertex.attributeMask & (uint)VertexAttributeMask.Normal) != 0
+                    ? vertex.normal : fallbackNormal);
+                tangents.Add((vertex.attributeMask & (uint)VertexAttributeMask.Tangent) != 0
+                    ? vertex.tangent : fallbackTangent);
+                colors.Add((vertex.attributeMask & (uint)VertexAttributeMask.Color) != 0
+                    ? (Color32)vertex.color : fallbackColor);
+                for (int channel = 0; channel < 8; channel++)
+                {
+                    int dimension = vertex.GetUVDimension(channel);
+                    uvDimensions[channel] = Math.Max(uvDimensions[channel], dimension);
+                    Vector4 uv = dimension > 0 ? vertex.GetUV(channel) : Vector4.zero;
+                    if (channel == 0 && dimension == 0)
+                    {
+                        uv = new Vector4(fallbackUV.x, fallbackUV.y, 0f, 0f);
+                        uvDimensions[channel] = Math.Max(uvDimensions[channel], 2);
+                    }
+                    uvs[channel].Add(uv);
+                }
+            }
         }
 
         private static IEnumerable<TriangleFace> EnumerateTriangles(StructureMesherResult3D result)
@@ -195,19 +197,26 @@ namespace WorldFlow
             IndexedMesh source = result.Mesh;
             var vertices = new List<Vector3>(source.vertices.Count);
             var normals = new List<Vector3>(source.vertices.Count);
+            var tangents = new List<Vector4>(source.vertices.Count);
             var colors = new List<Color32>(source.vertices.Count);
-            var uvs = new List<Vector2>(source.vertices.Count);
+            bool hasAnyNormal = false;
+            bool hasAnyTangent = false;
             for (int id = 0; id < source.vertices.Count; id++)
             {
-                Vector3 color = source.colors[id];
-                vertices.Add(source.vertices[id]);
-                normals.Add(source.normals[id]);
+                MeshVertex vertex = source.vertices[id];
+                vertices.Add(vertex.position);
+                normals.Add(vertex.normal);
+                tangents.Add(vertex.tangent);
+                hasAnyNormal |= (vertex.attributeMask & (uint)VertexAttributeMask.Normal) != 0;
+                hasAnyTangent |= (vertex.attributeMask & (uint)VertexAttributeMask.Tangent) != 0;
+                bool hasColor = (vertex.attributeMask & (uint)VertexAttributeMask.Color) != 0;
                 byte alpha = result.VertexAlpha != null && id < result.VertexAlpha.Count
-                    ? result.VertexAlpha[id] : (byte)255;
-                colors.Add(new Color32((byte)Mathf.RoundToInt(Mathf.Clamp01(color.x) * 255),
-                    (byte)Mathf.RoundToInt(Mathf.Clamp01(color.y) * 255),
-                    (byte)Mathf.RoundToInt(Mathf.Clamp01(color.z) * 255), alpha));
-                uvs.Add(source.uvs[id]);
+                    ? result.VertexAlpha[id]
+                    : hasColor ? (byte)Mathf.RoundToInt(Mathf.Clamp01(vertex.color.a) * 255f) : (byte)255;
+                Color color = hasColor ? vertex.color : Color.white;
+                colors.Add(new Color32((byte)Mathf.RoundToInt(Mathf.Clamp01(color.r) * 255f),
+                    (byte)Mathf.RoundToInt(Mathf.Clamp01(color.g) * 255f),
+                    (byte)Mathf.RoundToInt(Mathf.Clamp01(color.b) * 255f), alpha));
             }
 
             var materialByGroup = new Dictionary<int, uint>();
@@ -222,7 +231,71 @@ namespace WorldFlow
                 AddIndices(submeshes, material, triangle.x, triangle.y, triangle.z);
             }
 
-            return CreateIndexedTriangleMesh(vertices, normals, colors, uvs, submeshes, out materialIds);
+            var mesh = new Mesh { indexFormat = vertices.Count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16 };
+            mesh.SetVertices(vertices);
+            if (hasAnyNormal) mesh.SetNormals(normals);
+            if (hasAnyTangent) mesh.SetTangents(tangents);
+            mesh.SetColors(colors);
+            for (int channel = 0; channel < 8; channel++) SetUVChannel(mesh, channel, source.vertices);
+            mesh.subMeshCount = submeshes.Count;
+            materialIds = new uint[submeshes.Count];
+            submeshes.Keys.CopyTo(materialIds, 0);
+            Array.Sort(materialIds);
+            for (int i = 0; i < materialIds.Length; i++)
+                mesh.SetIndices(submeshes[materialIds[i]], MeshTopology.Triangles, i, false);
+            if (!hasAnyNormal && vertices.Count > 0) mesh.RecalculateNormals();
+            if (!hasAnyTangent && vertices.Count > 0) mesh.RecalculateTangents();
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+
+        private static void SetUVChannel(Mesh mesh, int channel, List<MeshVertex> vertices)
+        {
+            int dimension = 0;
+            for (int i = 0; i < vertices.Count; i++)
+                dimension = Math.Max(dimension, vertices[i].GetUVDimension(channel));
+            if (dimension == 0) return;
+
+            if (dimension == 2)
+            {
+                var values = new List<Vector2>(vertices.Count);
+                foreach (MeshVertex vertex in vertices)
+                {
+                    Vector4 uv = vertex.GetUV(channel);
+                    values.Add(new Vector2(uv.x, uv.y));
+                }
+                mesh.SetUVs(channel, values);
+            }
+            else if (dimension == 3)
+            {
+                var values = new List<Vector3>(vertices.Count);
+                foreach (MeshVertex vertex in vertices)
+                {
+                    Vector4 uv = vertex.GetUV(channel);
+                    values.Add(new Vector3(uv.x, uv.y, uv.z));
+                }
+                mesh.SetUVs(channel, values);
+            }
+            else
+            {
+                var values = new List<Vector4>(vertices.Count);
+                foreach (MeshVertex vertex in vertices) values.Add(vertex.GetUV(channel));
+                mesh.SetUVs(channel, values);
+            }
+        }
+
+        private static void AddIndices(Dictionary<long, List<int>> submeshes, int submeshIndex, uint material,
+            int a, int b, int c)
+        {
+            long key = ((long)(uint)submeshIndex << 32) | material;
+            if (!submeshes.TryGetValue(key, out var indices))
+            {
+                indices = new List<int>();
+                submeshes.Add(key, indices);
+            }
+            indices.Add(a);
+            indices.Add(b);
+            indices.Add(c);
         }
 
         private static void AddIndices(Dictionary<uint, List<int>> submeshes, uint material, int a, int b, int c)
@@ -254,6 +327,24 @@ namespace WorldFlow
             if (vertices.Count > 0) mesh.RecalculateTangents();
             mesh.RecalculateBounds();
             return mesh;
+        }
+
+        private static void SetUVChannel(Mesh mesh, int channel, List<Vector4> values, int dimension)
+        {
+            if (dimension < 2 || values.Count == 0) return;
+            if (dimension == 2)
+            {
+                var channelValues = new List<Vector2>(values.Count);
+                foreach (Vector4 value in values) channelValues.Add(new Vector2(value.x, value.y));
+                mesh.SetUVs(channel, channelValues);
+            }
+            else if (dimension == 3)
+            {
+                var channelValues = new List<Vector3>(values.Count);
+                foreach (Vector4 value in values) channelValues.Add(new Vector3(value.x, value.y, value.z));
+                mesh.SetUVs(channel, channelValues);
+            }
+            else mesh.SetUVs(channel, values);
         }
     }
 }
