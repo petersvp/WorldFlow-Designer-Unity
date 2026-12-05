@@ -10,10 +10,10 @@ What remains from core:
 [--] - New Shader with T/D + single draw call w/ Texture arrays
 
 
-[--]- Tilemap Mesh editor [get from TileVox Legacy]
-[--]	- but instead of numeric ids, it generates Tile assets
-[--]	+ need to rework for WaveFunctionCollapse - need to see how 
-[--]	- for now just port the old Mesher
+[--] - Tilemap Mesh editor [get from TileVox Legacy]
+[--]    - but instead of numeric ids, it generates Tile assets
+[--]    + need to rework for WaveFunctionCollapse - need to see how 
+[--]    - for now just port the old Mesher
 
 - Another Terrain shader that is drop in replacement for URP's terrain shader so i can use Unity heightmap terrains.
 	- Transition between Unity's Terrain AND WorldFlow's Voxel terrains

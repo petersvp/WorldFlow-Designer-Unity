@@ -8,25 +8,32 @@ using UnityEngine.Rendering.Universal;
 using Object = UnityEngine.Object;
 using TileVox;
 using WorldFlow;
+using PiDev.WorldFlow;
 
 namespace WorldFlow.Editor.TileVox
 {
     public class TilemapEditor : EditorWindow
     {
         private static readonly string[] PartNames = { "Center", "+X", "-X", "+Y", "-Y", "+Z", "-Z" };
-        private static readonly Bounds NormalizedTileBounds = new Bounds(Vector3.one * 0.5f, Vector3.one);
+        private static readonly Color[] PreviewSideColors =
+        {
+            Color.red,
+            new Color(1f, 0.5f, 0f),
+            Color.green,
+            Color.magenta,
+            Color.blue,
+            Color.cyan
+        };
+        internal static readonly Bounds NormalizedTileBounds = new Bounds(Vector3.one * 0.5f, Vector3.one);
+        private static readonly Dictionary<Tile, Texture2D> tileAssetPreviewTextures = new Dictionary<Tile, Texture2D>();
+        private static GUIStyle dropShadowLabelStyle;
+        [NonSerialized] private GUIStyle previewToolbarStyle;
+        [NonSerialized] private GUIStyle previewToolbarButtonStyle;
+        [NonSerialized] private GUIStyle previewSideButtonStyle;
         private const float PreviewTileSize = 100f;
         private const float PreviewTileSpacing = 6f;
         private const float PreviewFieldOfView = 7f;
-        private const float PreviewCameraDistance = 14f;
-        private const float PreviewRenderScale = 2f;
-        private static readonly Color TileSelectionColor = new Color(1f, 0.8f, 0f, 0.5f);
-        private static Color TileBackgroundColor => EditorGUIUtility.isProSkin
-            ? new Color(0.28f, 0.28f, 0.28f, 0.7f)
-            : new Color(0.82f, 0.82f, 0.82f, 0.7f);
-        private static Color SelectedPreviewBackground => EditorGUIUtility.isProSkin
-            ? new Color(0.28f, 0.28f, 0.28f, 0.7f)
-            : new Color(0.82f, 0.82f, 0.82f, 0.7f);
+        private const float PreviewSideToolbarHeight = 24f;
 
         private const string TileReorderDragKey = "WorldFlow.TileVox.TilemapEditor.Reorder";
 
@@ -36,16 +43,21 @@ namespace WorldFlow.Editor.TileVox
         private int selectionAnchorIndex = -1;
         private int reorderPressIndex = -1;
         private Vector2 reorderMouseDownPosition;
+        [NonSerialized] private Object[] projectSelectionBeforeGalleryClick;
         private Vector2 galleryScroll;
         private Vector2 previewRotation = new Vector2(45f, 30f);
-        private bool drawWire = true;
-        private bool drawCollider = true;
-        private bool drawTexture = true;
-        private bool drawEdgeColors = true;
+        public float previewToolbarHeight = 36f;
+        [SerializeField] private bool showClassification;
+        [NonSerialized] private Vector2 previewMouseDownPosition;
+        [NonSerialized] private bool previewPointerDragged;
+        private bool drawCollider;
+        private bool drawWireframe = true;
         private float leftPanelWidth = 278f;
-        private Rect selectedPreviewRect;
+        [SerializeField] private float editAreaHeight = 180f;
+        [SerializeField] private bool[] previewSideVisibility = { true, true, true, true, true, true };
+        private Rect editAreaRect;
         private Rect reorderMarkerRect;
-        [SerializeField] private Material previewMaterial;
+        [NonSerialized] private Material previewMaterialSource;
         [NonSerialized] private PreviewRenderUtility preview;
         [NonSerialized] private GameObject previewRoot;
         [NonSerialized] private MeshFilter[] previewPartFilters;
@@ -56,8 +68,8 @@ namespace WorldFlow.Editor.TileVox
         [NonSerialized] private ScriptableRendererData configuredRendererData;
         [NonSerialized] private RenderPipelineAsset configuredRenderPipeline;
         [NonSerialized] private Material[] previewMaterials;
-        [NonSerialized] private MaterialPropertyBlock[] previewColorBlocks;
-        [NonSerialized] private MaterialPropertyBlock whitePreviewColorBlock;
+        [NonSerialized] private Mesh selectedWirePreviewMesh;
+        [NonSerialized] private List<Tile> selectedWireTileSnapshot = new List<Tile>();
         [NonSerialized] private Dictionary<Tile, List<Mesh>> previewPartMeshes;
         [NonSerialized] private Dictionary<Tile, List<Mesh>> previewWireMeshes;
         [NonSerialized] private Material wireMaterial;
@@ -79,11 +91,12 @@ namespace WorldFlow.Editor.TileVox
             public bool isSelected;
         }
 
-        [MenuItem("Window/WorldFlow/TileVox/Tile Map Editor")]
+        [MenuItem("Window/WorldFlow/TileMap Editor")]
         private static void OpenSelectedMap()
         {
             TilemapEditor window = GetWindow<TilemapEditor>(typeof(SceneView));
-            window.titleContent = new GUIContent("Tilemap");
+            window.titleContent = WorldFlowIcons.Get("wfTileMap", "3D Tilemap", "Tile map editor",
+                ContentType.IconAndText);
             window.SetMap(Selection.activeObject as TileMapAsset);
             window.Show();
         }
@@ -94,7 +107,8 @@ namespace WorldFlow.Editor.TileVox
             TileMapAsset map = EditorUtility.InstanceIDToObject(instanceId) as TileMapAsset;
             if (map == null) return false;
             TilemapEditor window = GetWindow<TilemapEditor>(typeof(SceneView));
-            window.titleContent = new GUIContent("3D Tilemap");
+            window.titleContent = WorldFlowIcons.Get("wfTileMap", "3D Tilemap", "Tile map editor",
+                ContentType.IconAndText);
             window.SetMap(map);
             window.Show();
             return true;
@@ -111,8 +125,6 @@ namespace WorldFlow.Editor.TileVox
             if (previewCameraData == null)
                 previewCameraData = preview.camera.gameObject.AddComponent<UniversalAdditionalCameraData>();
             preview.camera.allowMSAA = true;
-            previewCameraData.renderPostProcessing = true;
-            previewCameraData.renderShadows = true;
             previewCameraData.requiresDepthTexture = true;
             previewCameraData.requiresColorTexture = true;
             previewCameraData.volumeLayerMask = ~0;
@@ -122,41 +134,25 @@ namespace WorldFlow.Editor.TileVox
             if (shader == null) shader = Shader.Find("Universal Render Pipeline/Unlit");
             if (shader == null) shader = Shader.Find("Unlit/Color");
             if (shader == null) shader = Shader.Find("Standard");
-            Debug.Log("Shader = " + shader == null ? "NULL " : shader.name);
-
-            if (shader != null)
+            BuildPreviewMaterials(shader);
+            Shader wireShader = shader;
+            if (wireShader != null)
             {
-                Color[] colors =
-                {
-                    new Color(0.82f, 0.82f, 0.82f),
-                    new Color(0.92f, 0.34f, 0.30f), new Color(0.52f, 0.18f, 0.16f),
-                    new Color(0.38f, 0.78f, 0.40f), new Color(0.20f, 0.46f, 0.24f),
-                    new Color(0.34f, 0.58f, 0.94f), new Color(0.20f, 0.34f, 0.60f)
-                };
-                previewMaterials = new Material[colors.Length];
-                previewColorBlocks = new MaterialPropertyBlock[colors.Length];
-                whitePreviewColorBlock = CreatePreviewColorBlock(Color.white);
-                for (int i = 0; i < colors.Length; i++)
-                {
-                    previewMaterials[i] = new Material(shader);
-                    SetPreviewMaterialColor(previewMaterials[i], colors[i]);
-                    previewColorBlocks[i] = CreatePreviewColorBlock(colors[i]);
-                }
-                wireMaterial = new Material(shader);
-                Color wireColor = new Color(0.06f, 0.06f, 0.06f, 1f);
-                SetPreviewMaterialColor(wireMaterial, wireColor);
+                wireMaterial = new Material(wireShader) { hideFlags = HideFlags.HideAndDontSave };
+                SetPreviewMaterialColor(wireMaterial, new Color(0.06f, 0.06f, 0.06f, 1f));
                 wireMaterial.renderQueue = 3000;
             }
             CreatePreviewRenderers();
-            if (preview.lights.Length > 0) preview.lights[0].shadows = LightShadows.Soft;
             if (tileMap == null)
             {
                 SetMap(Selection.activeObject as TileMapAsset);
             }
             else
             {
+                InitializeAppearanceTheme(tileMap);
                 InitializeLegacyDefaultBounds();
-                if (RemoveOrphanedTileSubAssets()) AssetDatabase.SaveAssets();
+                bool removedNullTiles = RemoveNullTileEntries(tileMap);
+                bool removedOrphanedTiles = RemoveOrphanedTileSubAssets();
                 if (selectedTileIndices.Count == 0 && tileMap.tiles != null && tileMap.tiles.Count > 0)
                 {
                     int selectedIndex = tileMap.tiles.IndexOf(selectedTile);
@@ -164,6 +160,7 @@ namespace WorldFlow.Editor.TileVox
                     selectedTile = tileMap.tiles[selectedIndex];
                     selectedTileIndices.Add(selectedIndex);
                     selectionAnchorIndex = selectedIndex;
+                    if (selectedTile != null) tileAssetPreviewTextures.Remove(selectedTile);
                 }
             }
         }
@@ -181,6 +178,7 @@ namespace WorldFlow.Editor.TileVox
                 previewRoot = null;
             }
             ClearPreviewCache();
+            ClearSelectedWirePreviewMesh();
             previewPartFilters = null;
             previewPartRenderers = null;
             previewWireFilters = null;
@@ -248,18 +246,71 @@ namespace WorldFlow.Editor.TileVox
             if (material.HasProperty("_Color")) material.SetColor("_Color", color);
         }
 
-        private static MaterialPropertyBlock CreatePreviewColorBlock(Color color)
+        private void BuildPreviewMaterials(Shader fallbackShader = null)
         {
-            var properties = new MaterialPropertyBlock();
-            properties.SetColor("_BaseColor", color);
-            properties.SetColor("_Color", color);
-            return properties;
+            if (previewMaterials != null)
+            {
+                foreach (Material material in previewMaterials)
+                    if (material != null) DestroyImmediate(material);
+            }
+
+            TileMapAsset.AppearanceSettings appearance = GetAppearance();
+            Material source = appearance != null ? appearance.material : null;
+            previewMaterialSource = source;
+            if (source == null && fallbackShader == null)
+            {
+                fallbackShader = Shader.Find("Universal Render Pipeline/Simple Lit");
+                if (fallbackShader == null) fallbackShader = Shader.Find("Universal Render Pipeline/Lit");
+                if (fallbackShader == null) fallbackShader = Shader.Find("Universal Render Pipeline/Unlit");
+                if (fallbackShader == null) fallbackShader = Shader.Find("Unlit/Color");
+                if (fallbackShader == null) fallbackShader = Shader.Find("Standard");
+            }
+            if (source == null && fallbackShader == null)
+            {
+                previewMaterials = null;
+                return;
+            }
+
+            previewMaterials = new Material[PartNames.Length];
+            previewMaterials[0] = source != null ? new Material(source) : new Material(fallbackShader);
+            previewMaterials[0].name = "TileVox Preview Material";
+            previewMaterials[0].hideFlags = HideFlags.HideAndDontSave;
+            if (source == null) SetPreviewMaterialColor(previewMaterials[0], new Color(0.82f, 0.82f, 0.82f));
+            for (int i = 1; i < previewMaterials.Length; i++)
+            {
+                previewMaterials[i] = new Material(previewMaterials[0])
+                {
+                    name = "TileVox Preview " + PartNames[i],
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                SetPreviewMaterialColor(previewMaterials[i], PreviewSideColors[i - 1]);
+            }
+        }
+
+        private void EnsurePreviewMaterials()
+        {
+            TileMapAsset.AppearanceSettings appearance = GetAppearance();
+            Material source = appearance != null ? appearance.material : null;
+            if (source == previewMaterialSource && previewMaterials != null) return;
+            BuildPreviewMaterials();
+        }
+
+        internal static void RefreshPreviewMaterials(TileMapAsset map)
+        {
+            if (map == null) return;
+            TilemapEditor[] windows = Resources.FindObjectsOfTypeAll<TilemapEditor>();
+            foreach (TilemapEditor window in windows)
+            {
+                if (window == null || window.tileMap != map) continue;
+                window.EnsurePreviewMaterials();
+                window.Repaint();
+            }
         }
 
         private void OnSelectionChange()
         {
             TileMapAsset selectedMap = Selection.activeObject as TileMapAsset;
-            if (selectedMap != null || Selection.activeObject == null) SetMap(selectedMap);
+            if (selectedMap != null && selectedMap != tileMap) SetMap(selectedMap);
             Repaint();
         }
 
@@ -267,13 +318,81 @@ namespace WorldFlow.Editor.TileVox
         {
             ClearPreviewCache();
             tileMap = map;
+            InitializeAppearanceTheme(tileMap);
+            EnsurePreviewMaterials();
             InitializeLegacyDefaultBounds();
-            if (RemoveOrphanedTileSubAssets()) AssetDatabase.SaveAssets();
+            bool removedNullTiles = RemoveNullTileEntries(tileMap);
+            bool removedOrphanedTiles = RemoveOrphanedTileSubAssets();
             selectedTile = tileMap != null && tileMap.tiles != null && tileMap.tiles.Count > 0 ? tileMap.tiles[0] : null;
             selectedTileIndices.Clear();
             selectionAnchorIndex = selectedTile != null ? 0 : -1;
-            if (selectedTile != null) selectedTileIndices.Add(0);
+            if (selectedTile != null)
+            {
+                selectedTileIndices.Add(0);
+                tileAssetPreviewTextures.Remove(selectedTile);
+            }
             Repaint();
+        }
+
+        internal static void InitializeAppearanceTheme(TileMapAsset map)
+        {
+            if (map == null) return;
+            if (map.appearanceSettings == null) map.appearanceSettings = new TileMapAsset.AppearanceSettings();
+            TileMapAsset.AppearanceSettings appearance = map.appearanceSettings;
+            if (appearance.themeColorsInitialized) return;
+            SetThemeColors(appearance);
+            appearance.themeColorsInitialized = true;
+            EditorUtility.SetDirty(map);
+        }
+
+        internal static void SetThemeColors(TileMapAsset.AppearanceSettings appearance)
+        {
+            bool proSkin = EditorGUIUtility.isProSkin;
+            appearance.backgroundColor = proSkin
+                ? new Color(0.28f, 0.28f, 0.28f, 1f)
+                : new Color(0.82f, 0.82f, 0.82f, 1f);
+            appearance.selectionColor = GUI.skin.settings.selectionColor;
+            appearance.selectionColor.a = 0.25f;
+            appearance.tileDropAreaColor = proSkin
+                ? new Color(0.1f, 0.8f, 0.2f, 0.25f)
+                : new Color(0.1f, 0.55f, 0.15f, 0.22f);
+        }
+
+        private TileMapAsset.AppearanceSettings GetAppearance()
+        {
+            return tileMap != null ? tileMap.appearanceSettings : null;
+        }
+
+        private Color GetAppearanceColor(bool dropArea, bool selected = false)
+        {
+            TileMapAsset.AppearanceSettings appearance = GetAppearance();
+            if (appearance != null)
+            {
+                if (dropArea) return appearance.tileDropAreaColor;
+                return selected
+                    ? Color.Lerp(appearance.backgroundColor, appearance.selectionColor,
+                        Mathf.Clamp01(appearance.selectionColor.a))
+                    : appearance.backgroundColor;
+            }
+            return dropArea
+                ? new Color(0.1f, 0.8f, 0.2f, 0.25f)
+                : EditorGUIUtility.isProSkin
+                    ? new Color(0.28f, 0.28f, 0.28f, 1f)
+                    : new Color(0.82f, 0.82f, 0.82f, 1f);
+        }
+
+        private Color GetSelectionOutlineColor()
+        {
+            TileMapAsset.AppearanceSettings appearance = GetAppearance();
+            Color color = appearance != null ? appearance.selectionColor : GUI.skin.settings.selectionColor;
+            color.a = 1f;
+            return color;
+        }
+
+        private Color GetSelectionFillColor()
+        {
+            TileMapAsset.AppearanceSettings appearance = GetAppearance();
+            return appearance != null ? appearance.selectionColor : GUI.skin.settings.selectionColor;
         }
 
         private void InitializeLegacyDefaultBounds()
@@ -303,15 +422,25 @@ namespace WorldFlow.Editor.TileVox
             {
                 if (!(asset is Tile tile) || tile == null || referencedTiles.Contains(tile)) continue;
                 ClearPreviewCache(tile);
-                Undo.DestroyObjectImmediate(tile);
+                DestroyImmediate(tile, true);
                 removedAny = true;
             }
             if (removedAny) EditorUtility.SetDirty(tileMap);
             return removedAny;
         }
 
+        internal static bool RemoveNullTileEntries(TileMapAsset map)
+        {
+            if (map == null || map.tiles == null) return false;
+            int removedCount = map.tiles.RemoveAll(tile => tile == null);
+            if (removedCount == 0) return false;
+            EditorUtility.SetDirty(map);
+            return true;
+        }
+
         private void OnGUI()
         {
+            EnsurePreviewMaterials();
             HandlePreviewMaterialDrop();
             if (Event.current.type == EventType.DragExited && GetTileReorderPayload() != null)
                 DragAndDrop.SetGenericData(TileReorderDragKey, null);
@@ -340,7 +469,7 @@ namespace WorldFlow.Editor.TileVox
         private void HandlePreviewMaterialDrop()
         {
             Event current = Event.current;
-            if (current.type != EventType.DragUpdated && current.type != EventType.DragPerform) return;
+            if (tileMap == null || current.type != EventType.DragUpdated && current.type != EventType.DragPerform) return;
             if (DragAndDrop.objectReferences.Length != 1 ||
                 !(DragAndDrop.objectReferences[0] is Material material) || material == null) return;
 
@@ -348,8 +477,13 @@ namespace WorldFlow.Editor.TileVox
             if (current.type == EventType.DragPerform)
             {
                 DragAndDrop.AcceptDrag();
-                previewMaterial = material;
-                Repaint();
+                Undo.RecordObject(tileMap, "Set Tile Map Preview Material");
+                if (tileMap.appearanceSettings == null)
+                    tileMap.appearanceSettings = new TileMapAsset.AppearanceSettings();
+                tileMap.appearanceSettings.material = material;
+                EditorUtility.SetDirty(tileMap);
+                EnsurePreviewMaterials();
+                InvalidateGalleryPreviewTextures();
             }
             current.Use();
         }
@@ -379,37 +513,66 @@ namespace WorldFlow.Editor.TileVox
             }
         }
 
+        private void HandleEditAreaResize(Rect rect)
+        {
+            Rect resizeRect = new Rect(rect.x, rect.yMax - 2f, rect.width, 4f);
+            EditorGUIUtility.AddCursorRect(resizeRect, MouseCursor.ResizeVertical);
+            int controlId = GUIUtility.GetControlID(FocusType.Passive);
+            Event current = Event.current;
+            if (current.type == EventType.MouseDown && resizeRect.Contains(current.mousePosition))
+            {
+                GUIUtility.hotControl = controlId;
+                current.Use();
+            }
+            else if (current.type == EventType.MouseDrag && GUIUtility.hotControl == controlId)
+            {
+                float maximumHeight = Mathf.Max(100f, position.height - 220f);
+                editAreaHeight = Mathf.Clamp(editAreaHeight + current.delta.y, 100f, maximumHeight);
+                current.Use();
+                Repaint();
+            }
+            else if (current.type == EventType.MouseUp && GUIUtility.hotControl == controlId)
+            {
+                GUIUtility.hotControl = 0;
+                current.Use();
+            }
+            if (current.type == EventType.Repaint)
+                EditorGUI.DrawRect(resizeRect, new Color(0.25f, 0.25f, 0.25f, 0.6f));
+        }
+
         private void DrawLeftPanel(Rect area)
         {
-            selectedPreviewRect = default;
-            GUILayout.BeginArea(new Rect(area.x + 8f, area.y + 8f, area.width - 16f, area.height - 16f));
+            editAreaRect = default;
+            GUILayout.BeginArea(area);
             DrawBoundsDropPanel();
 
-            GUILayout.Space(8f);
-            selectedPreviewRect = GUILayoutUtility.GetRect(area.width - 20f, area.width * 0.62f,
+            GUILayout.Label("Edit area", EditorStyles.boldLabel);
+            editAreaRect = GUILayoutUtility.GetRect(area.width, editAreaHeight,
                 GUILayout.ExpandWidth(true));
-            Rect previewContent = selectedPreviewRect;
-            previewContent.yMin += 16f;
+            HandleEditAreaResize(editAreaRect);
+            Rect previewContent = editAreaRect;
+            previewContent.yMin += Mathf.Max(1f, previewToolbarHeight) + PreviewSideToolbarHeight;
             HandlePreviewRotation(previewContent);
-            DrawSelectedTilePreview();
+            DrawEditArea();
+            GUILayout.Space(4f);
+            DrawHorizontalSeparator();
+            DrawTileNameField();
             GUILayout.EndArea();
-            DrawRectOutline(area, new Color(0.25f, 0.25f, 0.25f, 0.55f), 1f);
         }
 
         private void DrawBoundsDropPanel()
         {
             Rect panel = GUILayoutUtility.GetRect(32f, EditorGUIUtility.singleLineHeight * 3f + 4f,
                 GUILayout.ExpandWidth(true));
-            var labelStyle = new GUIStyle(GUI.skin.textArea)
+            var labelStyle = new GUIStyle(GUI.skin.label)
             {
                 alignment = TextAnchor.UpperCenter,
                 richText = true
             };
-            GUI.Box(panel, GUIContent.none, GUI.skin.textArea);
             labelStyle.normal.textColor = new Color(0f, 0f, 0f, 0.6f);
             GUI.Label(panel, "<b>Bounds</b> (Drop mesh to set)", labelStyle);
-            Rect fieldRect = new Rect(panel.x + 2f, panel.y + EditorGUIUtility.singleLineHeight + 2f,
-                panel.width - 4f, EditorGUIUtility.singleLineHeight * 2f);
+            Rect fieldRect = new Rect(panel.x, panel.y + EditorGUIUtility.singleLineHeight + 2f,
+                panel.width, EditorGUIUtility.singleLineHeight * 2f);
             if (tileMap != null)
             {
                 EditorGUI.BeginChangeCheck();
@@ -423,7 +586,7 @@ namespace WorldFlow.Editor.TileVox
             }
             else
             {
-                GUI.Label(fieldRect, "No Tile Map selected", GUI.skin.box);
+                GUI.Label(fieldRect, "No Tile Map selected", labelStyle);
             }
 
             Event current = Event.current;
@@ -432,10 +595,9 @@ namespace WorldFlow.Editor.TileVox
             {
                 bool canDrop = DragAndDrop.visualMode != DragAndDropVisualMode.Rejected;
                 EditorGUI.DrawRect(panel, canDrop
-                    ? new Color(0f, 1f, 0f, 0.25f)
+                    ? GetAppearanceColor(true)
                     : new Color(1f, 0f, 0f, 0.25f));
             }
-            DrawRectOutline(panel, new Color(0.25f, 0.25f, 0.25f, 0.7f), 1f);
             if (!pointerOverPanel || tileMap == null ||
                 current.type != EventType.DragUpdated && current.type != EventType.DragPerform) return;
 
@@ -587,8 +749,14 @@ namespace WorldFlow.Editor.TileVox
                 cardRect.position -= item.scroll;
                 if (Event.current.type == EventType.Repaint)
                 {
-                    Texture tilePreview = RenderTilePreview(item.tile, cardRect.size,
-                        item.isSelected ? TileSelectionColor : TileBackgroundColor);
+                    Texture tilePreview = null;
+                    if (tileAssetPreviewTextures.TryGetValue(item.tile, out Texture2D cachedPreview) &&
+                        cachedPreview != null)
+                        tilePreview = cachedPreview;
+                    else
+                        tilePreview = RenderTilePreview(item.tile, cardRect.size,
+                            item.isSelected ? GetAppearanceColor(false, true) : GetAppearanceColor(false),
+                            saveAsAssetPreview: true);
                     if (tilePreview != null)
                     {
                         GUI.DrawTexture(cardRect, tilePreview, ScaleMode.StretchToFill, true);
@@ -596,19 +764,28 @@ namespace WorldFlow.Editor.TileVox
                 }
                 DrawRectOutline(cardRect,
                     selectedTileIndices.Contains(item.index)
-                        ? new Color(1f, 0.72f, 0.18f, 0.95f) // var?
-                        : new Color(0.18f, 0.18f, 0.18f, 0.2f), //var?
+                        ? GetSelectionOutlineColor()
+                        : new Color(0.18f, 0.18f, 0.18f, 0.2f),
                     selectedTileIndices.Contains(item.index) ? 2f : 1f);
                 if (Event.current.type == EventType.Repaint && cardRect.Contains(Event.current.mousePosition) &&
                     CanReplaceTile(DragAndDrop.objectReferences))
                 {
                     EditorGUI.DrawRect(cardRect, new Color(0.1f, 0.8f, 0.2f, 0.25f));
-                    EditorGUI.DropShadowLabel(cardRect, "Replace tile?", EditorStyles.boldLabel);
+                    DrawDropShadowLabel(cardRect, "Replace tile?");
+                    DrawRectOutline(cardRect, new Color(0.1f, 0.8f, 0.2f, 0.95f), 2f);
+                }
+                TileReorderPayload reorderPayload = GetTileReorderPayload();
+                if (Event.current.type == EventType.Repaint && reorderPayload != null &&
+                    cardRect.Contains(Event.current.mousePosition) &&
+                    Mathf.Abs(Event.current.mousePosition.x - cardRect.center.x) <= cardRect.width * 0.2f)
+                {
+                    EditorGUI.DrawRect(cardRect, new Color(0.1f, 0.8f, 0.2f, 0.25f));
+                    DrawDropShadowLabel(cardRect, "Replace Mesh / Collider");
                     DrawRectOutline(cardRect, new Color(0.1f, 0.8f, 0.2f, 0.95f), 2f);
                 }
             }
             if (Event.current.type == EventType.Repaint && reorderMarkerRect.width > 0f)
-                EditorGUI.DrawRect(reorderMarkerRect, new Color(1f, 0.8f, 0f, 1f));
+                EditorGUI.DrawRect(reorderMarkerRect, GetSelectionOutlineColor());
             GUI.EndGroup();
             GUILayout.EndArea();
             DrawRectOutline(area, new Color(0.25f, 0.25f, 0.25f, 0.55f), 1f);
@@ -659,12 +836,41 @@ namespace WorldFlow.Editor.TileVox
             EditorGUI.DrawRect(new Rect(rect.xMax - thickness, rect.y, thickness, rect.height), color);
         }
 
+        private static void DrawDropShadowLabel(Rect rect, string text)
+        {
+            if (dropShadowLabelStyle == null)
+            {
+                dropShadowLabelStyle = new GUIStyle(EditorStyles.boldLabel)
+                {
+                    alignment = TextAnchor.MiddleCenter,
+                    fontSize = 16,
+                    wordWrap = true
+                };
+                dropShadowLabelStyle.normal.textColor = Color.white;
+                dropShadowLabelStyle.hover.textColor = Color.white;
+                dropShadowLabelStyle.active.textColor = Color.white;
+                dropShadowLabelStyle.focused.textColor = Color.white;
+            }
+            EditorGUI.DropShadowLabel(rect, text, dropShadowLabelStyle);
+        }
+
         private void HandleGalleryTileInput(Tile tile, int tileIndex, Rect rect)
         {
             Event current = Event.current;
             int controlId = GUIUtility.GetControlID(tileIndex + 1, FocusType.Passive);
             if (current.type == EventType.MouseDown && current.button == 0 && rect.Contains(current.mousePosition))
             {
+                if (current.clickCount > 1)
+                {
+                    TileEditor.Open(tile);
+                    if (projectSelectionBeforeGalleryClick != null)
+                        Selection.objects = projectSelectionBeforeGalleryClick;
+                    GUIUtility.hotControl = 0;
+                    reorderPressIndex = -1;
+                    current.Use();
+                    return;
+                }
+                projectSelectionBeforeGalleryClick = Selection.objects;
                 SelectTile(tile, tileIndex, current.shift, current.control || current.command);
                 reorderPressIndex = tileIndex;
                 reorderMouseDownPosition = current.mousePosition;
@@ -717,30 +923,141 @@ namespace WorldFlow.Editor.TileVox
             Event current = Event.current;
             TileReorderPayload payload = GetTileReorderPayload();
             if (payload == null || !rect.Contains(current.mousePosition)) return;
+            bool replaceDrop = payload.sourceIndices.Length == 1 &&
+                               Mathf.Abs(current.mousePosition.x - rect.center.x) <= rect.width * 0.2f;
             if (current.type == EventType.DragUpdated)
             {
-                DragAndDrop.visualMode = DragAndDropVisualMode.Move;
-                bool insertAfter = current.mousePosition.x >= rect.center.x;
-                float markerX = insertAfter ? rect.xMax : rect.xMin;
-                reorderMarkerRect = new Rect(markerX - galleryScroll.x - 1.5f,
-                    rect.yMin - galleryScroll.y, 3f, rect.height);
+                DragAndDrop.visualMode = replaceDrop ? DragAndDropVisualMode.Copy : DragAndDropVisualMode.Move;
+                if (replaceDrop)
+                {
+                    reorderMarkerRect = default;
+                }
+                else
+                {
+                    bool insertAfter = current.mousePosition.x >= rect.center.x;
+                    float markerX = insertAfter ? rect.xMax : rect.xMin;
+                    reorderMarkerRect = new Rect(markerX - galleryScroll.x - 1.5f,
+                        rect.yMin - galleryScroll.y, 3f, rect.height);
+                }
                 current.Use();
                 Repaint();
             }
             else if (current.type == EventType.DragPerform)
             {
                 DragAndDrop.AcceptDrag();
-                bool insertAfter = current.mousePosition.x >= rect.center.x;
-                ReorderTiles(payload.sourceIndices, targetIndex + (insertAfter ? 1 : 0));
+                if (replaceDrop && payload.sourceIndices.Length == 1)
+                {
+                    int sourceIndex = payload.sourceIndices[0];
+                    if (sourceIndex >= 0 && sourceIndex < tileMap.tiles.Count)
+                        ShowTileDataReplaceMenu(tileMap.tiles[sourceIndex], tileMap.tiles[targetIndex]);
+                }
+                else
+                {
+                    bool insertAfter = current.mousePosition.x >= rect.center.x;
+                    ReorderTiles(payload.sourceIndices, targetIndex + (insertAfter ? 1 : 0));
+                }
                 DragAndDrop.SetGenericData(TileReorderDragKey, null);
                 reorderMarkerRect = default;
                 current.Use();
             }
         }
 
+        private void ShowTileDataReplaceMenu(Tile source, Tile target)
+        {
+            if (source == null || target == null || source == target) return;
+            var menu = new GenericMenu();
+            menu.AddItem(new GUIContent("Mesh"), false, () => CopyTileMeshData(source, target));
+            menu.AddItem(new GUIContent("Collider"), false, () => CopyTileColliderData(source, target));
+            menu.ShowAsContext();
+        }
+
+        private void CopyTileMeshData(Tile source, Tile target)
+        {
+            if (source == null || target == null || source == target) return;
+            Undo.RecordObject(target, "Copy Tile Mesh");
+            target.mainMesh = CloneMainMesh(source.mainMesh);
+            EditorUtility.SetDirty(target);
+            ClearPreviewCache(target);
+            Repaint();
+        }
+
+        private void CopyTileColliderData(Tile source, Tile target)
+        {
+            if (source == null || target == null || source == target) return;
+            Undo.RecordObject(target, "Copy Tile Collider");
+            target.collisionMesh = CloneColliderMesh(source.collisionMesh);
+            EditorUtility.SetDirty(target);
+            ClearPreviewCache(target);
+            Repaint();
+        }
+
+        private static Tile.MainMeshComponents CloneMainMesh(Tile.MainMeshComponents source)
+        {
+            if (source == null) return new Tile.MainMeshComponents();
+            return new Tile.MainMeshComponents
+            {
+                center = CloneTriangleMesh(source.center),
+                positiveX = CloneTriangleMesh(source.positiveX),
+                negativeX = CloneTriangleMesh(source.negativeX),
+                positiveY = CloneTriangleMesh(source.positiveY),
+                negativeY = CloneTriangleMesh(source.negativeY),
+                positiveZ = CloneTriangleMesh(source.positiveZ),
+                negativeZ = CloneTriangleMesh(source.negativeZ)
+            };
+        }
+
+        private static TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> CloneTriangleMesh(
+            TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> source)
+        {
+            var copy = new TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>();
+            if (source == null || source.triangles == null) return copy;
+            foreach (TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle sourceTriangle in source.triangles)
+            {
+                var triangle = sourceTriangle;
+                triangle.face.tags = CloneTags(triangle.face.tags);
+                Tile.Edge edge = triangle.edgeAB;
+                edge.tags = CloneTags(edge.tags);
+                triangle.edgeAB = edge;
+                edge = triangle.edgeBC;
+                edge.tags = CloneTags(edge.tags);
+                triangle.edgeBC = edge;
+                edge = triangle.edgeCA;
+                edge.tags = CloneTags(edge.tags);
+                triangle.edgeCA = edge;
+                copy.triangles.Add(triangle);
+            }
+            return copy;
+        }
+
+        private static Tile.ColliderMeshComponents CloneColliderMesh(Tile.ColliderMeshComponents source)
+        {
+            if (source == null) return new Tile.ColliderMeshComponents();
+            return new Tile.ColliderMeshComponents
+            {
+                center = CloneColliderTriangleMesh(source.center),
+                positiveX = CloneColliderTriangleMesh(source.positiveX),
+                negativeX = CloneColliderTriangleMesh(source.negativeX),
+                positiveY = CloneColliderTriangleMesh(source.positiveY),
+                negativeY = CloneColliderTriangleMesh(source.negativeY),
+                positiveZ = CloneColliderTriangleMesh(source.positiveZ),
+                negativeZ = CloneColliderTriangleMesh(source.negativeZ)
+            };
+        }
+
+        private static TriangleMeshV<Vector3> CloneColliderTriangleMesh(TriangleMeshV<Vector3> source)
+        {
+            var copy = new TriangleMeshV<Vector3>();
+            if (source != null && source.triangles != null)
+                copy.triangles.AddRange(source.triangles);
+            return copy;
+        }
+
+        private static string[] CloneTags(string[] tags) => tags == null ? null : (string[])tags.Clone();
+
         private void ReorderTiles(int[] sourceIndices, int targetIndex)
         {
             if (sourceIndices == null || sourceIndices.Length == 0 || tileMap.tiles == null) return;
+            HashSet<Tile> previousSelection = CaptureSelectedTiles();
             var indices = new List<int>(sourceIndices);
             indices.Sort();
             var movedTiles = new List<Tile>(indices.Count);
@@ -768,8 +1085,9 @@ namespace WorldFlow.Editor.TileVox
             for (int i = 0; i < movedTiles.Count; i++) selectedTileIndices.Add(insertIndex + i);
             selectionAnchorIndex = insertIndex;
             selectedTile = tileMap.tiles[insertIndex];
+            InvalidateSelectionPreviewChanges(previousSelection);
+            SyncUnityTileSelection();
             EditorUtility.SetDirty(tileMap);
-            AssetDatabase.SaveAssets();
             Repaint();
         }
 
@@ -788,7 +1106,15 @@ namespace WorldFlow.Editor.TileVox
                 Object dropped = DragAndDrop.objectReferences[0];
                 Mesh mesh = GetSingleTileMesh(dropped);
                 if (mesh != null)
-                    ReplaceTileMesh(tile, mesh, GetSingleTileRotation(dropped));
+                {
+                    Quaternion rotation = GetSingleTileRotation(dropped);
+                    var menu = new GenericMenu();
+                    menu.AddItem(new GUIContent("Mesh"), false,
+                        () => ReplaceTileMesh(tile, mesh, rotation));
+                    menu.AddItem(new GUIContent("Collider"), false,
+                        () => ReplaceTileColliderMesh(tile, mesh, rotation));
+                    menu.ShowAsContext();
+                }
                 Repaint();
                 current.Use();
             }
@@ -815,6 +1141,15 @@ namespace WorldFlow.Editor.TileVox
                 }
                 return;
             }
+            if (IsDraggingTilesFromCurrentMap())
+            {
+                if (current.type == EventType.DragUpdated)
+                {
+                    DragAndDrop.visualMode = DragAndDropVisualMode.Move;
+                    current.Use();
+                }
+                return;
+            }
             bool valid = CanImport(DragAndDrop.objectReferences);
             if (current.type == EventType.DragUpdated)
             {
@@ -830,8 +1165,8 @@ namespace WorldFlow.Editor.TileVox
             }
             else if (current.type == EventType.Repaint && DragAndDrop.objectReferences.Length > 0)
             {
-                EditorGUI.DrawRect(area, valid ? new Color(0.1f, 0.8f, 0.2f, 0.18f) : new Color(0.9f, 0.1f, 0.1f, 0.2f));
-                EditorGUI.DropShadowLabel(area, valid ? "Drop to add tile" : "Cannot drop this", EditorStyles.boldLabel);
+                EditorGUI.DrawRect(area, valid ? GetAppearanceColor(true) : new Color(0.9f, 0.1f, 0.1f, 0.2f));
+                DrawDropShadowLabel(area, valid ? "Drop to add tile" : "Cannot drop this");
                 DrawRectOutline(area, valid ? new Color(0.1f, 0.8f, 0.2f, 0.95f) : new Color(0.9f, 0.1f, 0.1f, 0.95f), 2f);
             }
         }
@@ -847,6 +1182,14 @@ namespace WorldFlow.Editor.TileVox
                 if (gameObject != null && CanImportGameObject(gameObject)) continue;
                 return false;
             }
+            return true;
+        }
+
+        private bool IsDraggingTilesFromCurrentMap()
+        {
+            if (tileMap == null || tileMap.tiles == null || DragAndDrop.objectReferences.Length == 0) return false;
+            foreach (Object item in DragAndDrop.objectReferences)
+                if (!(item is Tile tile) || tile == null || !tileMap.tiles.Contains(tile)) return false;
             return true;
         }
 
@@ -927,7 +1270,10 @@ namespace WorldFlow.Editor.TileVox
             string mapPath = AssetDatabase.GetAssetPath(tileMap);
             if (string.IsNullOrEmpty(mapPath)) return;
             bool hasResolvedBounds = TryResolveDroppedBounds(objects, out Bounds resolvedBounds);
-            Undo.RecordObject(tileMap, "Add Tiles to Tile Map");
+            Undo.IncrementCurrentGroup();
+            int undoGroup = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Import Tiles");
+            Undo.RegisterCompleteObjectUndo(tileMap, "Import Tiles");
             if (hasResolvedBounds)
             {
                 tileMap.bounds = resolvedBounds;
@@ -967,7 +1313,7 @@ namespace WorldFlow.Editor.TileVox
                 }
             }
             EditorUtility.SetDirty(tileMap);
-            AssetDatabase.SaveAssets();
+            Undo.CollapseUndoOperations(undoGroup);
         }
 
         private void ImportTilesetMeshes(Transform parent, Transform boundsMarker, string mapPath)
@@ -1020,15 +1366,19 @@ namespace WorldFlow.Editor.TileVox
 
         private void AddTile(Mesh mesh, string tileName, string mapPath, Quaternion rotation)
         {
+            HashSet<Tile> previousSelection = CaptureSelectedTiles();
             Tile tile = CreateInstance<Tile>();
             tile.name = tileName;
             AssignTileParts(tile, tileMap.bounds, ConvertMeshToTriangles(mesh, rotation));
             AssetDatabase.AddObjectToAsset(tile, mapPath);
+            Undo.RegisterCreatedObjectUndo(tile, "Import Tile");
             tileMap.tiles.Add(tile);
             selectedTileIndices.Clear();
             selectedTileIndices.Add(tileMap.tiles.Count - 1);
             selectionAnchorIndex = tileMap.tiles.Count - 1;
             selectedTile = tile;
+            InvalidateSelectionPreviewChanges(previousSelection);
+            SyncUnityTileSelection();
         }
 
         private void ReplaceTileMesh(Tile tile, Mesh mesh, Quaternion rotation)
@@ -1040,17 +1390,32 @@ namespace WorldFlow.Editor.TileVox
             ClearPreviewCache(tile);
         }
 
+        private void ReplaceTileColliderMesh(Tile tile, Mesh mesh, Quaternion rotation)
+        {
+            if (tile == null) return;
+            Undo.RecordObject(tile, "Replace Tile Collider Mesh");
+            AssignTileColliderParts(tile, tileMap.bounds, ConvertMeshToTriangles(mesh, rotation));
+            EditorUtility.SetDirty(tile);
+            ClearPreviewCache(tile);
+        }
+
         private void HandlePreviewRotation(Rect rect)
         {
-            int controlId = GUIUtility.GetControlID(FocusType.Passive);
+            int controlId = GUIUtility.GetControlID(FocusType.Keyboard);
             Event current = Event.current;
             if (current.type == EventType.MouseDown && rect.Contains(current.mousePosition))
             {
+                GUI.FocusControl(null);
+                GUIUtility.keyboardControl = controlId;
+                previewMouseDownPosition = current.mousePosition;
+                previewPointerDragged = false;
                 GUIUtility.hotControl = controlId;
                 current.Use();
             }
             else if (current.type == EventType.MouseDrag && GUIUtility.hotControl == controlId)
             {
+                if ((current.mousePosition - previewMouseDownPosition).sqrMagnitude >= 9f)
+                    previewPointerDragged = true;
                 previewRotation.x += current.delta.x;
                 previewRotation.y = Mathf.Clamp(previewRotation.y + current.delta.y, -30f, 30f);
                 current.Use();
@@ -1059,53 +1424,196 @@ namespace WorldFlow.Editor.TileVox
             else if (current.type == EventType.MouseUp && GUIUtility.hotControl == controlId)
             {
                 GUIUtility.hotControl = 0;
+                if (previewPointerDragged)
+                    InvalidateGalleryPreviewTextures();
                 Repaint();
                 current.Use();
             }
         }
 
-        private void DrawSelectedTilePreview()
+        private void DrawEditArea()
         {
-            if (selectedPreviewRect.width <= 0f || selectedPreviewRect.height <= 0f) return;
-            GUI.Box(selectedPreviewRect, GUIContent.none, GUI.skin.textArea);
-            Rect toolbar = new Rect(selectedPreviewRect.x, selectedPreviewRect.y,
-                selectedPreviewRect.width, 16f);
-            GUI.color = new Color(0.7f, 0.7f, 0.7f, 1f);
-            drawWire = GUI.Toggle(new Rect(toolbar.x, toolbar.y, 40f, 16f), drawWire, "Wire", GUI.skin.button);
-            drawCollider = GUI.Toggle(new Rect(toolbar.x + 40f, toolbar.y, 60f, 16f), drawCollider, "Collider", GUI.skin.button);
-            drawTexture = GUI.Toggle(new Rect(toolbar.x + 100f, toolbar.y, 60f, 16f), drawTexture, "Texture", GUI.skin.button);
-            drawEdgeColors = GUI.Toggle(new Rect(toolbar.x + 160f, toolbar.y, 50f, 16f), drawEdgeColors, "Edges", GUI.skin.button);
-            GUI.color = Color.white;
-
-            Rect content = selectedPreviewRect;
-            content.yMin += 16f;
-            content.xMin += 1f;
-            content.xMax -= 1f;
-            content.yMax -= 1f;
-            EditorGUI.DrawRect(content, SelectedPreviewBackground);
-            if (Event.current.type == EventType.Repaint)
-            {
-                if (selectedTile == null)
-                    EditorGUI.DropShadowLabel(content, "Nothing selected", EditorStyles.centeredGreyMiniLabel);
-                else
+            if (editAreaRect.width <= 0f || editAreaRect.height <= 0f) return;
+            float toolbarHeight = Mathf.Max(1f, previewToolbarHeight);
+            if (previewToolbarStyle == null)
+                previewToolbarStyle = new GUIStyle(EditorStyles.toolbar);
+            if (previewToolbarButtonStyle == null)
+                previewToolbarButtonStyle = new GUIStyle(EditorStyles.toolbarButton);
+            if (previewSideButtonStyle == null)
+                previewSideButtonStyle = new GUIStyle(EditorStyles.toolbarButton)
                 {
-                    Texture rendered = RenderTilePreview(selectedTile, content.size, SelectedPreviewBackground);
-                    if (rendered != null) GUI.DrawTexture(content, rendered, ScaleMode.ScaleToFit, true);
-                }
+                    fixedHeight = PreviewSideToolbarHeight - 2f
+                };
+            previewToolbarStyle.fixedHeight = toolbarHeight;
+            previewToolbarButtonStyle.fixedHeight = toolbarHeight - 2f;
+            EditorGUI.DrawRect(editAreaRect, GetAppearanceColor(false));
+            Rect toolbar = new Rect(editAreaRect.x, editAreaRect.y, editAreaRect.width, toolbarHeight);
+            GUI.Box(toolbar, GUIContent.none, previewToolbarStyle);
+            const float iconButtonWidth = 34f;
+            bool nextDrawWireframe = GUI.Toggle(new Rect(toolbar.x, toolbar.y, iconButtonWidth, toolbarHeight),
+                drawWireframe, WorldFlowIcons.Get("wfWirePreview", "Wire", "Wireframe", ContentType.Icon),
+                previewToolbarButtonStyle);
+            if (nextDrawWireframe != drawWireframe)
+            {
+                drawWireframe = nextDrawWireframe;
+                InvalidateGalleryPreviewTextures();
             }
-            DrawRectOutline(selectedPreviewRect, new Color(0.25f, 0.25f, 0.25f, 0.65f), 1f);
+            bool nextDrawCollider = GUI.Toggle(new Rect(toolbar.x + iconButtonWidth, toolbar.y,
+                iconButtonWidth, toolbarHeight), drawCollider,
+                WorldFlowIcons.Get("wfHull", "Collider", "Collider", ContentType.Icon), previewToolbarButtonStyle);
+            if (nextDrawCollider != drawCollider)
+            {
+                drawCollider = nextDrawCollider;
+                InvalidateGalleryPreviewTextures();
+            }
+            bool nextShowClassification = GUI.Toggle(new Rect(toolbar.x + iconButtonWidth * 2f, toolbar.y,
+                iconButtonWidth, toolbarHeight), showClassification,
+                WorldFlowIcons.Get("Face", "Face", "Show tile side classification colors", ContentType.Icon),
+                previewToolbarButtonStyle);
+            if (nextShowClassification != showClassification)
+            {
+                showClassification = nextShowClassification;
+                InvalidateGalleryPreviewTextures();
+            }
+
+            Rect sideToolbar = new Rect(editAreaRect.x, toolbar.yMax, editAreaRect.width,
+                PreviewSideToolbarHeight);
+            EditorGUI.DrawRect(sideToolbar, new Color(0.25f, 0.25f, 0.25f, 0.35f));
+            EnsurePreviewSideVisibility();
+            for (int i = 0; i < PreviewSideColors.Length; i++)
+            {
+                Rect sideButton = new Rect(sideToolbar.x + iconButtonWidth * i, sideToolbar.y,
+                    iconButtonWidth, sideToolbar.height);
+                Color previousBackground = GUI.backgroundColor;
+                GUI.backgroundColor = Color.Lerp(Color.gray, PreviewSideColors[i], 0.3f);
+                bool visible = GUI.Toggle(sideButton, previewSideVisibility[i], PartNames[i + 1],
+                    previewSideButtonStyle);
+                GUI.backgroundColor = previousBackground;
+                if (visible == previewSideVisibility[i]) continue;
+                previewSideVisibility[i] = visible;
+                ClearSelectedWirePreviewMesh();
+                InvalidateGalleryPreviewTextures();
+            }
+
+            Rect content = editAreaRect;
+            content.yMin += toolbarHeight + PreviewSideToolbarHeight;
+            Color backgroundColor = GetAppearanceColor(false);
+            EditorGUI.DrawRect(content, backgroundColor);
+            if (Event.current.type != EventType.Repaint) return;
+            if (selectedTileIndices.Count > 1)
+            {
+                Texture rendered = RenderTilePreview(null, content.size, backgroundColor, wireOnly: true,
+                    editArea: true);
+                if (rendered != null) GUI.DrawTexture(content, rendered, ScaleMode.ScaleToFit, true);
+                if (preview != null) preview.camera.aspect = content.width / content.height;
+                if (drawCollider)
+                    foreach (int index in selectedTileIndices)
+                        if (index >= 0 && index < tileMap.tiles.Count)
+                            DrawColliderPreviewOverlay(content, tileMap.tiles[index]);
+            }
+            else if (selectedTile == null)
+                DrawDropShadowLabel(content, "Nothing selected");
+            else
+            {
+                Texture rendered = RenderTilePreview(selectedTile, content.size, backgroundColor, editArea: true);
+                if (rendered != null) GUI.DrawTexture(content, rendered, ScaleMode.ScaleToFit, true);
+                if (preview != null) preview.camera.aspect = content.width / content.height;
+                if (drawCollider) DrawColliderPreviewOverlay(content, selectedTile);
+            }
+        }
+        private void EnsurePreviewSideVisibility()
+        {
+            if (previewSideVisibility != null && previewSideVisibility.Length == PartNames.Length - 1) return;
+            previewSideVisibility = new bool[PartNames.Length - 1];
+            for (int i = 0; i < previewSideVisibility.Length; i++) previewSideVisibility[i] = true;
         }
 
-        private Texture RenderTilePreview(Tile tile, Vector2 size, Color backgroundColor)
+        private bool IsPreviewPartVisible(int part)
         {
-            if (preview == null || previewMaterials == null || tile == null || size.x <= 0f || size.y <= 0f)
+            if (part <= 0) return true;
+            EnsurePreviewSideVisibility();
+            return previewSideVisibility[part - 1];
+        }
+
+        private void DrawHorizontalSeparator()
+        {
+            Rect separator = GUILayoutUtility.GetRect(1f, 1f, GUILayout.ExpandWidth(true));
+            EditorGUI.DrawRect(separator, new Color(0.25f, 0.25f, 0.25f, 0.7f));
+        }
+
+        private void DrawTileNameField()
+        {
+            bool canEdit = selectedTile != null && selectedTileIndices.Count == 1;
+            EditorGUI.BeginDisabledGroup(!canEdit);
+            EditorGUI.BeginChangeCheck();
+            string nextName = EditorGUILayout.TextField("Name", canEdit ? selectedTile.name : string.Empty);
+            if (EditorGUI.EndChangeCheck() && canEdit)
+            {
+                Undo.RecordObject(selectedTile, "Rename Tile");
+                selectedTile.name = nextName;
+                EditorUtility.SetDirty(selectedTile);
+                EditorApplication.RepaintProjectWindow();
+            }
+            EditorGUI.EndDisabledGroup();
+        }
+
+        private void DrawColliderPreviewOverlay(Rect rect, Tile tile)
+        {
+            if (tile == null || tile.collisionMesh == null || preview == null || previewRoot == null) return;
+            GUI.BeginGroup(rect);
+            Handles.BeginGUI();
+            Color previousColor = Handles.color;
+            for (int part = 0; part < PartNames.Length; part++)
+            {
+                if (!IsPreviewPartVisible(part)) continue;
+                TriangleMeshV<Vector3> mesh = GetTileColliderPart(tile, part);
+                if (mesh == null || mesh.triangles == null) continue;
+                foreach (TriangleMeshV<Vector3>.Triangle triangle in mesh.triangles)
+                {
+                    Vector2 a = ProjectPreviewPoint(triangle.a, rect, out _) - rect.position;
+                    Vector2 b = ProjectPreviewPoint(triangle.b, rect, out _) - rect.position;
+                    Vector2 c = ProjectPreviewPoint(triangle.c, rect, out _) - rect.position;
+                    Handles.color = new Color(0.1f, 1f, 0.1f, 0.3f);
+                    Handles.DrawAAConvexPolygon(a, b, c);
+                    Handles.color = new Color(0.1f, 1f, 0.1f, 0.9f);
+                    Handles.DrawAAPolyLine(1.5f, a, b, c, a);
+                }
+            }
+            Handles.color = previousColor;
+            Handles.EndGUI();
+            GUI.EndGroup();
+        }
+
+        private Vector2 ProjectPreviewPoint(Vector3 point, Rect rect, out float depth)
+        {
+            Vector3 viewport = preview.camera.WorldToViewportPoint(previewRoot.transform.TransformPoint(point));
+            depth = viewport.z;
+            return new Vector2(rect.x + viewport.x * rect.width,
+                rect.y + (1f - viewport.y) * rect.height);
+        }
+
+        private Texture RenderTilePreview(Tile tile, Vector2 size, Color backgroundColor, bool wireOnly = false,
+            bool saveAsAssetPreview = false, bool editArea = false)
+        {
+            if (preview == null || previewMaterials == null || (!wireOnly && tile == null) ||
+                size.x <= 0f || size.y <= 0f)
                 return null;
+            Mesh selectedWireMesh = wireOnly ? GetSelectedTilesWirePreviewMesh() : null;
+            if (wireOnly && selectedWireMesh == null) return null;
             Texture rendered = null;
             bool previewStarted = false;
+            bool createAssetPreview = saveAsAssetPreview && tile != null &&
+                                     (!tileAssetPreviewTextures.TryGetValue(tile, out Texture2D cachedPreview) ||
+                                      cachedPreview == null);
             try
             {
-                Vector2 renderSize = size * PreviewRenderScale;
-                preview.BeginPreview(new Rect(0f, 0f, renderSize.x, renderSize.y), GUIStyle.none);
+                TileMapAsset.AppearanceSettings appearance = GetAppearance();
+                float renderScale = appearance != null ? Mathf.Max(0.1f, appearance.renderScale) : 2f;
+                float cameraDistance = appearance != null ? Mathf.Max(0.1f, appearance.cameraDistance) : 14f;
+                Vector2 renderSize = size * renderScale;
+                Rect renderRect = new Rect(0f, 0f, renderSize.x, renderSize.y);
+                if (createAssetPreview) preview.BeginStaticPreview(renderRect);
+                else preview.BeginPreview(renderRect, GUIStyle.none);
                 previewStarted = true;
                 preview.camera.cameraType = CameraType.Game;
                 preview.camera.clearFlags = CameraClearFlags.SolidColor;
@@ -1115,34 +1623,50 @@ namespace WorldFlow.Editor.TileVox
                 ConfigurePreviewRenderer();
                 preview.camera.fieldOfView = PreviewFieldOfView;
                 preview.camera.aspect = renderSize.x / renderSize.y;
-                preview.camera.transform.position = new Vector3(0f, 0f, -PreviewCameraDistance);
+                preview.camera.transform.position = new Vector3(0f, 0f, -cameraDistance);
                 preview.camera.transform.rotation = Quaternion.identity;
                 preview.camera.nearClipPlane = 0.01f;
-                preview.camera.farClipPlane = PreviewCameraDistance * 4f;
-                preview.lights[0].color = Color.white;
-                preview.lights[0].intensity = 1.2f;
+                preview.camera.farClipPlane = cameraDistance * 4f;
+                TileMapAsset.Lighting lighting = appearance != null ? appearance.lighting : default;
+                if (preview.lights.Length > 0)
+                {
+                    preview.lights[0].color = lighting.light0Color;
+                    preview.lights[0].intensity = lighting.light0Intensity;
+                    preview.lights[0].shadows = appearance != null && appearance.dropShadows
+                        ? LightShadows.Soft : LightShadows.None;
+                }
+                if (preview.lights.Length > 1)
+                {
+                    preview.lights[1].color = lighting.light1Color;
+                    preview.lights[1].intensity = lighting.light1Intensity;
+                    preview.lights[1].shadows = appearance != null && appearance.dropShadows
+                        ? LightShadows.Soft : LightShadows.None;
+                }
 
                 Quaternion rotation = Quaternion.Euler(-previewRotation.y, 0f, 0f) *
                                       Quaternion.Euler(0f, -previewRotation.x, 0f);
                 previewRoot.transform.SetPositionAndRotation(
                     rotation * new Vector3(-0.5f, -0.5f, -0.5f), rotation);
                 previewRoot.transform.localScale = Vector3.one;
-                List<Mesh> meshes = GetPreviewPartMeshes(tile);
-                for (int i = 0; i < meshes.Count; i++)
+                List<Mesh> meshes = wireOnly ? null : GetPreviewPartMeshes(tile);
+                for (int i = 0; i < previewPartRenderers.Length; i++)
                 {
-                    previewPartFilters[i].sharedMesh = meshes[i];
-                    previewPartRenderers[i].sharedMaterial = previewMaterial != null
-                        ? previewMaterial : previewMaterials[i];
-                    previewPartRenderers[i].SetPropertyBlock(
-                        drawEdgeColors ? previewColorBlocks[i] : whitePreviewColorBlock);
-                    previewPartRenderers[i].enabled = meshes[i] != null;
+                    if (!wireOnly) previewPartFilters[i].sharedMesh = meshes[i];
+                    previewPartRenderers[i].sharedMaterial = showClassification
+                        ? previewMaterials[i] : previewMaterials[0];
+                    previewPartRenderers[i].enabled = !wireOnly && IsPreviewPartVisible(i) && meshes[i] != null;
                 }
-                List<Mesh> wires = GetPreviewWireMeshes(tile);
-                for (int i = 0; i < wires.Count; i++)
+                List<Mesh> wires = wireOnly ? null : GetPreviewWireMeshes(tile);
+                for (int i = 0; i < previewWireRenderers.Length; i++)
                 {
-                    previewWireFilters[i].sharedMesh = wires[i];
+                    Mesh wireMesh = wireOnly
+                        ? (i == 0 ? selectedWireMesh : null)
+                        : wires[i];
+                    previewWireFilters[i].sharedMesh = wireMesh;
                     previewWireRenderers[i].sharedMaterial = wireMaterial;
-                    previewWireRenderers[i].enabled = drawWire && wires[i] != null && wireMaterial != null;
+                    previewWireRenderers[i].enabled =
+                        (wireOnly || drawWireframe) &&
+                        IsPreviewPartVisible(i) && wireMesh != null && wireMaterial != null;
                 }
                 preview.Render(
                     allowScriptableRenderPipeline: true,
@@ -1158,7 +1682,7 @@ namespace WorldFlow.Editor.TileVox
                 {
                     try
                     {
-                        rendered = preview.EndPreview();
+                        rendered = createAssetPreview ? preview.EndStaticPreview() : preview.EndPreview();
                     }
                     catch (Exception exception)
                     {
@@ -1166,7 +1690,45 @@ namespace WorldFlow.Editor.TileVox
                     }
                 }
             }
+            if (createAssetPreview && rendered is Texture2D assetPreview)
+            {
+                tileAssetPreviewTextures[tile] = assetPreview;
+                EditorApplication.RepaintProjectWindow();
+            }
             return rendered;
+        }
+
+        internal static Texture2D GetTileAssetPreview(Tile tile, int width, int height)
+        {
+            if (tile == null) return null;
+            if (tileAssetPreviewTextures.TryGetValue(tile, out Texture2D cachedPreview) && cachedPreview != null)
+                return cachedPreview;
+
+            TilemapEditor[] windows = Resources.FindObjectsOfTypeAll<TilemapEditor>();
+            foreach (TilemapEditor window in windows)
+            {
+                if (window.tileMap == null || window.tileMap.tiles == null || !window.tileMap.tiles.Contains(tile))
+                    continue;
+                Texture rendered = window.RenderTilePreview(tile, new Vector2(width, height),
+                    window.GetAppearanceColor(false), saveAsAssetPreview: true);
+                return rendered as Texture2D;
+            }
+            return null;
+        }
+
+        internal static void InvalidateTilePreview(Tile tile)
+        {
+            if (tile == null) return;
+            tileAssetPreviewTextures.Remove(tile);
+            TilemapEditor[] windows = Resources.FindObjectsOfTypeAll<TilemapEditor>();
+            foreach (TilemapEditor window in windows)
+            {
+                if (window == null || window.tileMap == null || window.tileMap.tiles == null ||
+                    !window.tileMap.tiles.Contains(tile)) continue;
+                window.ClearPreviewCache(tile);
+                window.Repaint();
+            }
+            EditorApplication.RepaintProjectWindow();
         }
 
         private void ConfigurePreviewRenderer()
@@ -1175,8 +1737,9 @@ namespace WorldFlow.Editor.TileVox
                 previewCameraData = preview.camera.GetComponent<UniversalAdditionalCameraData>();
             if (previewCameraData == null) return;
 
-            previewCameraData.renderPostProcessing = true;
-            previewCameraData.renderShadows = true;
+            TileMapAsset.AppearanceSettings appearance = GetAppearance();
+            previewCameraData.renderPostProcessing = appearance == null || appearance.postProcessingEnabled;
+            previewCameraData.renderShadows = appearance == null || appearance.dropShadows;
             previewCameraData.requiresDepthTexture = true;
             previewCameraData.requiresColorTexture = true;
             previewCameraData.volumeLayerMask = ~0;
@@ -1233,29 +1796,108 @@ namespace WorldFlow.Editor.TileVox
             return meshes;
         }
 
-        private static Mesh CreatePreviewPartMesh(Tile tile, int part)
+        private Mesh GetSelectedTilesWirePreviewMesh()
         {
-            TriangleMesh partMesh = GetTilePart(tile, part);
+            if (selectedWireTileSnapshot == null) selectedWireTileSnapshot = new List<Tile>();
+            int validSelectionCount = 0;
+            for (int i = 0; i < selectedTileIndices.Count; i++)
+            {
+                int index = selectedTileIndices[i];
+                if (tileMap != null && tileMap.tiles != null && index >= 0 && index < tileMap.tiles.Count &&
+                    tileMap.tiles[index] != null) validSelectionCount++;
+            }
+
+            bool matches = selectedWireTileSnapshot.Count == validSelectionCount;
+            int selectedPosition = 0;
+            if (matches)
+            {
+                for (int i = 0; i < selectedTileIndices.Count; i++)
+                {
+                    int index = selectedTileIndices[i];
+                    if (tileMap == null || tileMap.tiles == null || index < 0 || index >= tileMap.tiles.Count) continue;
+                    Tile tile = tileMap.tiles[index];
+                    if (tile == null) continue;
+                    if (selectedWireTileSnapshot[selectedPosition++] == tile) continue;
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches) return selectedWirePreviewMesh;
+
+            ClearSelectedWirePreviewMesh();
+            var vertices = new List<Vector3>();
+            var combinedIndices = new List<int>();
+            for (int i = 0; i < selectedTileIndices.Count; i++)
+            {
+                int index = selectedTileIndices[i];
+                if (tileMap == null || tileMap.tiles == null || index < 0 || index >= tileMap.tiles.Count) continue;
+                Tile selected = tileMap.tiles[index];
+                if (selected == null) continue;
+                selectedWireTileSnapshot.Add(selected);
+                List<Mesh> tileWires = GetPreviewWireMeshes(selected);
+                for (int part = 0; part < tileWires.Count; part++)
+                {
+                    if (!IsPreviewPartVisible(part)) continue;
+                    Mesh tileWire = tileWires[part];
+                    if (tileWire == null) continue;
+                    int vertexOffset = vertices.Count;
+                    vertices.AddRange(tileWire.vertices);
+                    int[] wireIndices = tileWire.GetIndices(0);
+                    for (int j = 0; j < wireIndices.Length; j++)
+                        combinedIndices.Add(vertexOffset + wireIndices[j]);
+                }
+            }
+            if (vertices.Count == 0) return null;
+
+            selectedWirePreviewMesh = new Mesh
+            {
+                name = "TileVox Selected Wire Preview",
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            if (vertices.Count > 65535) selectedWirePreviewMesh.indexFormat = IndexFormat.UInt32;
+            selectedWirePreviewMesh.SetVertices(vertices);
+            selectedWirePreviewMesh.SetIndices(combinedIndices, MeshTopology.Lines, 0);
+            selectedWirePreviewMesh.RecalculateBounds();
+            return selectedWirePreviewMesh;
+        }
+
+        private void ClearSelectedWirePreviewMesh()
+        {
+            if (selectedWirePreviewMesh != null) DestroyImmediate(selectedWirePreviewMesh);
+            selectedWirePreviewMesh = null;
+            if (selectedWireTileSnapshot != null) selectedWireTileSnapshot.Clear();
+        }
+
+        internal static Mesh CreatePreviewPartMesh(Tile tile, int part)
+        {
+                TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> partMesh = GetTilePart(tile, part);
             if (partMesh == null || partMesh.triangles == null || partMesh.triangles.Count == 0) return null;
             int vertexCount = partMesh.triangles.Count * 3;
             var vertices = new Vector3[vertexCount];
             var normals = new Vector3[vertexCount];
+            var tangents = new Vector4[vertexCount];
+            var uv1 = new List<Vector4>(vertexCount);
             var indices = new int[vertexCount];
             for (int i = 0; i < partMesh.triangles.Count; i++)
             {
-                TriangleFace triangle = partMesh.triangles[i];
+                TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle triangle = partMesh.triangles[i];
                 int vertex = i * 3;
                 vertices[vertex] = triangle.a.position;
                 vertices[vertex + 1] = triangle.b.position;
                 vertices[vertex + 2] = triangle.c.position;
                 Vector3 faceNormal = Vector3.Cross(triangle.b.position - triangle.a.position,
                     triangle.c.position - triangle.a.position).normalized;
-                normals[vertex] = (triangle.a.attributeMask & (uint)VertexAttributeMask.Normal) != 0
-                    ? triangle.a.normal : faceNormal;
-                normals[vertex + 1] = (triangle.b.attributeMask & (uint)VertexAttributeMask.Normal) != 0
-                    ? triangle.b.normal : faceNormal;
-                normals[vertex + 2] = (triangle.c.attributeMask & (uint)VertexAttributeMask.Normal) != 0
-                    ? triangle.c.normal : faceNormal;
+                Vector3 absoluteNormal = new Vector3(Mathf.Abs(faceNormal.x), Mathf.Abs(faceNormal.y),
+                    Mathf.Abs(faceNormal.z));
+                AddLegacyUv(uv1, triangle.a.position, absoluteNormal);
+                AddLegacyUv(uv1, triangle.b.position, absoluteNormal);
+                AddLegacyUv(uv1, triangle.c.position, absoluteNormal);
+                normals[vertex] = triangle.a.normal;
+                normals[vertex + 1] = triangle.b.normal;
+                normals[vertex + 2] = triangle.c.normal;
+                tangents[vertex] = triangle.a.tangent;
+                tangents[vertex + 1] = triangle.b.tangent;
+                tangents[vertex + 2] = triangle.c.tangent;
                 indices[vertex] = vertex;
                 indices[vertex + 1] = vertex + 1;
                 indices[vertex + 2] = vertex + 2;
@@ -1265,24 +1907,38 @@ namespace WorldFlow.Editor.TileVox
             mesh.vertices = vertices;
             mesh.triangles = indices;
             mesh.normals = normals;
+            mesh.tangents = tangents;
+            mesh.SetUVs(0, uv1);
             mesh.RecalculateBounds();
             return mesh;
         }
 
-        private static Mesh CreatePreviewWireMesh(Tile tile, int part)
+        private static void AddLegacyUv(List<Vector4> uv1, Vector3 position, Vector3 absoluteNormal)
         {
-            TriangleMesh partMesh = GetTilePart(tile, part);
+            Vector2 uv;
+            if (absoluteNormal.x >= absoluteNormal.y && absoluteNormal.x >= absoluteNormal.z)
+                uv = new Vector2(position.z, position.y);
+            else if (absoluteNormal.y >= absoluteNormal.x && absoluteNormal.y >= absoluteNormal.z)
+                uv = new Vector2(position.x, position.z);
+            else
+                uv = new Vector2(position.x, position.y);
+            uv1.Add(new Vector4(uv.x, uv.y, 0f, 0f));
+        }
+
+        internal static Mesh CreatePreviewWireMesh(Tile tile, int part)
+        {
+            TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> partMesh = GetTilePart(tile, part);
             if (partMesh == null || partMesh.triangles == null || partMesh.triangles.Count == 0) return null;
             int vertexCount = partMesh.triangles.Count * 3;
             var vertices = new Vector3[vertexCount];
             var lines = new int[partMesh.triangles.Count * 6];
             for (int i = 0; i < partMesh.triangles.Count; i++)
             {
-                TriangleFace triangle = partMesh.triangles[i];
+                TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle triangle = partMesh.triangles[i];
                 int vertex = i * 3;
-                Vector3 a = triangle.a;
-                Vector3 b = triangle.b;
-                Vector3 c = triangle.c;
+                Vector3 a = triangle.a.position;
+                Vector3 b = triangle.b.position;
+                Vector3 c = triangle.c.position;
                 Vector3 offset = Vector3.Cross(b - a, c - a).normalized * 0.0005f;
                 vertices[vertex] = a + offset;
                 vertices[vertex + 1] = b + offset;
@@ -1305,6 +1961,7 @@ namespace WorldFlow.Editor.TileVox
 
         private void SelectTile(Tile tile, int index, bool shift, bool control)
         {
+            HashSet<Tile> previousSelection = CaptureSelectedTiles();
             if (shift)
             {
                 int anchor = selectionAnchorIndex >= 0 && selectionAnchorIndex < tileMap.tiles.Count
@@ -1331,33 +1988,66 @@ namespace WorldFlow.Editor.TileVox
                 selectionAnchorIndex = index;
                 selectedTile = tile;
             }
+            InvalidateSelectionPreviewChanges(previousSelection);
+            SyncUnityTileSelection();
             GUI.FocusControl(null);
             Repaint();
         }
 
         private void SelectAllTiles()
         {
+            HashSet<Tile> previousSelection = CaptureSelectedTiles();
             selectedTileIndices.Clear();
             if (tileMap.tiles == null || tileMap.tiles.Count == 0)
             {
                 selectedTile = null;
                 selectionAnchorIndex = -1;
+                InvalidateSelectionPreviewChanges(previousSelection);
+                SyncUnityTileSelection();
                 Repaint();
                 return;
             }
             for (int i = 0; i < tileMap.tiles.Count; i++) selectedTileIndices.Add(i);
             selectionAnchorIndex = 0;
             selectedTile = tileMap.tiles[0];
+            InvalidateSelectionPreviewChanges(previousSelection);
+            SyncUnityTileSelection();
             GUI.FocusControl(null);
             Repaint();
+        }
+
+        private HashSet<Tile> CaptureSelectedTiles()
+        {
+            var selected = new HashSet<Tile>();
+            if (tileMap == null || tileMap.tiles == null) return selected;
+            foreach (int index in selectedTileIndices)
+            {
+                if (index < 0 || index >= tileMap.tiles.Count) continue;
+                Tile tile = tileMap.tiles[index];
+                if (tile != null) selected.Add(tile);
+            }
+            return selected;
+        }
+
+        private void InvalidateSelectionPreviewChanges(HashSet<Tile> previousSelection)
+        {
+            HashSet<Tile> currentSelection = CaptureSelectedTiles();
+            foreach (Tile tile in previousSelection)
+                if (tile != null && !currentSelection.Contains(tile)) tileAssetPreviewTextures.Remove(tile);
+            foreach (Tile tile in currentSelection)
+                if (tile != null && !previousSelection.Contains(tile)) tileAssetPreviewTextures.Remove(tile);
         }
 
         private void RemoveSelectedTiles()
         {
             if (tileMap.tiles == null || selectedTileIndices.Count == 0) return;
+            HashSet<Tile> previousSelection = CaptureSelectedTiles();
             selectedTileIndices.Sort();
             int nextIndex = selectedTileIndices[0];
-            Undo.RecordObject(tileMap, "Remove Tiles From Tile Map");
+            Undo.IncrementCurrentGroup();
+            int undoGroup = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Delete Tiles");
+            Undo.RegisterCompleteObjectUndo(tileMap, "Delete Tiles");
             for (int i = selectedTileIndices.Count - 1; i >= 0; i--)
             {
                 int index = selectedTileIndices[i];
@@ -1369,7 +2059,6 @@ namespace WorldFlow.Editor.TileVox
                     AssetDatabase.GetAssetPath(removedTile) == AssetDatabase.GetAssetPath(tileMap))
                     Undo.DestroyObjectImmediate(removedTile);
             }
-            RemoveOrphanedTileSubAssets();
             selectedTileIndices.Clear();
             if (tileMap.tiles.Count > 0)
             {
@@ -1383,15 +2072,46 @@ namespace WorldFlow.Editor.TileVox
                 selectedTile = null;
                 selectionAnchorIndex = -1;
             }
+            InvalidateSelectionPreviewChanges(previousSelection);
+            SyncUnityTileSelection();
             EditorUtility.SetDirty(tileMap);
-            AssetDatabase.SaveAssets();
+            Undo.CollapseUndoOperations(undoGroup);
             Repaint();
+        }
+
+        private void SyncUnityTileSelection()
+        {
+            if (tileMap == null || tileMap.tiles == null)
+            {
+                Selection.objects = Array.Empty<Object>();
+                return;
+            }
+
+            var selectedObjects = new List<Object>(selectedTileIndices.Count);
+            foreach (int index in selectedTileIndices)
+            {
+                if (index < 0 || index >= tileMap.tiles.Count) continue;
+                Tile tile = tileMap.tiles[index];
+                if (tile != null) selectedObjects.Add(tile);
+            }
+            Selection.objects = selectedObjects.ToArray();
         }
 
         private void ClearPreviewCache()
         {
             ClearPreviewMeshes(previewPartMeshes);
             ClearPreviewMeshes(previewWireMeshes);
+            ClearSelectedWirePreviewMesh();
+            if (tileMap != null && tileMap.tiles != null)
+                foreach (Tile tile in tileMap.tiles)
+                    if (tile != null) tileAssetPreviewTextures.Remove(tile);
+        }
+
+        private void InvalidateGalleryPreviewTextures()
+        {
+            tileAssetPreviewTextures.Clear();
+            EditorApplication.RepaintProjectWindow();
+            Repaint();
         }
 
         private static void ClearPreviewMeshes(Dictionary<Tile, List<Mesh>> cache)
@@ -1408,6 +2128,8 @@ namespace WorldFlow.Editor.TileVox
         private void ClearPreviewCache(Tile tile)
         {
             if (tile == null) return;
+            tileAssetPreviewTextures.Remove(tile);
+            ClearSelectedWirePreviewMesh();
             if (previewPartMeshes != null && previewPartMeshes.TryGetValue(tile, out List<Mesh> partMeshes))
             {
                 foreach (Mesh mesh in partMeshes)
@@ -1431,8 +2153,16 @@ namespace WorldFlow.Editor.TileVox
                 var triangles = new List<TriangleFace>();
                 for (int part = 0; part < PartNames.Length; part++)
                 {
-                    TriangleMesh mesh = GetTilePart(tile, part);
-                    if (mesh != null && mesh.triangles != null) triangles.AddRange(mesh.triangles);
+                    TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> mesh = GetTilePart(tile, part);
+                    if (mesh == null || mesh.triangles == null) continue;
+                    foreach (TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle triangle in mesh.triangles)
+                        triangles.Add(new TriangleFace(
+                            ToMeshVertex(triangle.a),
+                            ToMeshVertex(triangle.b),
+                            ToMeshVertex(triangle.c),
+                            0,
+                            (uint)triangle.face.materialId,
+                            triangle.face.materialId));
                 }
                 Undo.RecordObject(tile, "Classify Tile Mesh Parts");
                 AssignTileParts(tile, triangles);
@@ -1441,7 +2171,7 @@ namespace WorldFlow.Editor.TileVox
             ClearPreviewCache();
         }
 
-        private static List<TriangleFace> ConvertMeshToTriangles(Mesh mesh, Quaternion rotation)
+        internal static List<TriangleFace> ConvertMeshToTriangles(Mesh mesh, Quaternion rotation)
         {
             var triangles = new List<TriangleFace>();
             if (mesh == null) return triangles;
@@ -1501,13 +2231,13 @@ namespace WorldFlow.Editor.TileVox
             AssignTileParts(tile, normalizedTriangles);
         }
 
-        private static void AssignTileParts(Tile tile, IList<TriangleFace> triangles)
+        internal static void AssignTileParts(Tile tile, IList<TriangleFace> triangles)
         {
             for (int part = 0; part < PartNames.Length; part++)
             {
-                TriangleMesh mesh = GetTilePart(tile, part);
-                if (mesh == null) SetTilePart(tile, part, mesh = new TriangleMesh());
-                if (mesh.triangles == null) mesh.triangles = new List<TriangleFace>();
+                TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> mesh = GetTilePart(tile, part);
+                if (mesh == null) SetTilePart(tile, part, mesh = new TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>());
+                if (mesh.triangles == null) mesh.triangles = new List<TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle>();
                 else mesh.triangles.Clear();
             }
 
@@ -1515,39 +2245,122 @@ namespace WorldFlow.Editor.TileVox
             foreach (TriangleFace triangle in triangles)
             {
                 int part = GetLegacyBoundaryPart(triangle.a, triangle.b, triangle.c, threshold);
-                GetTilePart(tile, part).triangles.Add(triangle);
+                GetTilePart(tile, part).triangles.Add(new TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle
+                {
+                    a = ToTileVertex(triangle.a),
+                    b = ToTileVertex(triangle.b),
+                    c = ToTileVertex(triangle.c),
+                    face = new Tile.Face { materialId = triangle.submeshIndex }
+                });
             }
         }
 
-        private static TriangleMesh GetTilePart(Tile tile, int part)
+        internal static Tile.Vertex ToTileVertex(MeshVertex vertex)
+        {
+            return new Tile.Vertex
+            {
+                position = vertex.Position,
+                normal = vertex.Normal,
+                tangent = vertex.Tangent,
+                color = vertex.Color,
+                uv = vertex.UV0
+            };
+        }
+
+        private static MeshVertex ToMeshVertex(Tile.Vertex vertex)
+        {
+            var meshVertex = new MeshVertex(vertex.position);
+            meshVertex.Normal = vertex.normal;
+            meshVertex.Tangent = vertex.tangent;
+            meshVertex.Color = vertex.color;
+            meshVertex.UV0 = vertex.uv;
+            return meshVertex;
+        }
+
+        private static void AssignTileColliderParts(Tile tile, Bounds bounds, IList<TriangleFace> triangles)
+        {
+            if (tile.collisionMesh == null) tile.collisionMesh = new Tile.ColliderMeshComponents();
+            for (int part = 0; part < PartNames.Length; part++)
+            {
+                TriangleMeshV<Vector3> mesh = GetTileColliderPart(tile, part);
+                if (mesh == null) SetTileColliderPart(tile, part, mesh = new TriangleMeshV<Vector3>());
+                if (mesh.triangles == null) mesh.triangles = new List<TriangleMeshV<Vector3>.Triangle>();
+                else mesh.triangles.Clear();
+            }
+
+            const float threshold = 0.00001f;
+            foreach (TriangleFace triangle in triangles)
+            {
+                Vector3 a = BoundsMath.RemapBounds(triangle.a.Position, bounds, NormalizedTileBounds);
+                Vector3 b = BoundsMath.RemapBounds(triangle.b.Position, bounds, NormalizedTileBounds);
+                Vector3 c = BoundsMath.RemapBounds(triangle.c.Position, bounds, NormalizedTileBounds);
+                int part = GetLegacyBoundaryPart(a, b, c, threshold);
+                GetTileColliderPart(tile, part).triangles.Add(new TriangleMeshV<Vector3>.Triangle
+                {
+                    a = a,
+                    b = b,
+                    c = c
+                });
+            }
+        }
+
+        internal static TriangleMeshV<Vector3> GetTileColliderPart(Tile tile, int part)
         {
             switch (part)
             {
-                case 1: return tile.positiveX;
-                case 2: return tile.negativeX;
-                case 3: return tile.positiveY;
-                case 4: return tile.negativeY;
-                case 5: return tile.positiveZ;
-                case 6: return tile.negativeZ;
-                default: return tile.center;
+                case 1: return tile.collisionMesh.positiveX;
+                case 2: return tile.collisionMesh.negativeX;
+                case 3: return tile.collisionMesh.positiveY;
+                case 4: return tile.collisionMesh.negativeY;
+                case 5: return tile.collisionMesh.positiveZ;
+                case 6: return tile.collisionMesh.negativeZ;
+                default: return tile.collisionMesh.center;
             }
         }
 
-        private static void SetTilePart(Tile tile, int part, TriangleMesh mesh)
+        internal static void SetTileColliderPart(Tile tile, int part, TriangleMeshV<Vector3> mesh)
         {
             switch (part)
             {
-                case 1: tile.positiveX = mesh; break;
-                case 2: tile.negativeX = mesh; break;
-                case 3: tile.positiveY = mesh; break;
-                case 4: tile.negativeY = mesh; break;
-                case 5: tile.positiveZ = mesh; break;
-                case 6: tile.negativeZ = mesh; break;
-                default: tile.center = mesh; break;
+                case 1: tile.collisionMesh.positiveX = mesh; break;
+                case 2: tile.collisionMesh.negativeX = mesh; break;
+                case 3: tile.collisionMesh.positiveY = mesh; break;
+                case 4: tile.collisionMesh.negativeY = mesh; break;
+                case 5: tile.collisionMesh.positiveZ = mesh; break;
+                case 6: tile.collisionMesh.negativeZ = mesh; break;
+                default: tile.collisionMesh.center = mesh; break;
             }
         }
 
-        private static int GetLegacyBoundaryPart(Vector3 a, Vector3 b, Vector3 c, float threshold)
+        internal static TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> GetTilePart(Tile tile, int part)
+        {
+            switch (part)
+            {
+                case 1: return tile.mainMesh.positiveX;
+                case 2: return tile.mainMesh.negativeX;
+                case 3: return tile.mainMesh.positiveY;
+                case 4: return tile.mainMesh.negativeY;
+                case 5: return tile.mainMesh.positiveZ;
+                case 6: return tile.mainMesh.negativeZ;
+                default: return tile.mainMesh.center;
+            }
+        }
+
+        internal static void SetTilePart(Tile tile, int part, TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> mesh)
+        {
+            switch (part)
+            {
+                case 1: tile.mainMesh.positiveX = mesh; break;
+                case 2: tile.mainMesh.negativeX = mesh; break;
+                case 3: tile.mainMesh.positiveY = mesh; break;
+                case 4: tile.mainMesh.negativeY = mesh; break;
+                case 5: tile.mainMesh.positiveZ = mesh; break;
+                case 6: tile.mainMesh.negativeZ = mesh; break;
+                default: tile.mainMesh.center = mesh; break;
+            }
+        }
+
+        internal static int GetLegacyBoundaryPart(Vector3 a, Vector3 b, Vector3 c, float threshold)
         {
             int xPositive = CountAtLeast(a.x, b.x, c.x, 1f - threshold);
             int xNegative = CountAtMost(a.x, b.x, c.x, threshold);
@@ -1570,5 +2383,19 @@ namespace WorldFlow.Editor.TileVox
 
         private static int CountAtMost(float a, float b, float c, float threshold) =>
             (a <= threshold ? 1 : 0) + (b <= threshold ? 1 : 0) + (c <= threshold ? 1 : 0);
+    }
+}
+
+internal class TileMapAssetSaveProcessor : AssetModificationProcessor
+{
+    private static string[] OnWillSaveAssets(string[] paths)
+    {
+        if (paths == null) return paths;
+        foreach (string path in paths)
+        {
+            TileMapAsset map = AssetDatabase.LoadAssetAtPath<TileMapAsset>(path);
+            WorldFlow.Editor.TileVox.TilemapEditor.RemoveNullTileEntries(map);
+        }
+        return paths;
     }
 }

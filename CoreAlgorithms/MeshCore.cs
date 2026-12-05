@@ -1,9 +1,363 @@
 using System.Collections.Generic;
 using System;
 using UnityEngine;
+using UnityEngine.Rendering;
+using PiDev.VoxelCore;
 
 namespace WorldFlow
 {
+    /// <summary>Face geometry whose vertices retain their concrete data type.</summary>
+    public interface IFace<TVertex> where TVertex : IVertex
+    {
+        int VertexCount { get; }
+        TVertex GetVertex(int index);
+    }
+
+    /// <summary>Edge endpoints retain their concrete vertex data type.</summary>
+    public interface IEdge<TVertex> where TVertex : IVertex
+    {
+        TVertex A { get; set; }
+        TVertex B { get; set; }
+    }
+
+    /// <summary>A triangle owns one typed face value.</summary>
+    public interface ITriangleData<TFace>
+    {
+        TFace Face { get; set; }
+    }
+
+    /// <summary>A triangle owns one face value and its three typed edges.</summary>
+    public interface ITriangleData<TFace, TEdge> : ITriangleData<TFace>
+    {
+        TEdge EdgeAB { get; set; }
+        TEdge EdgeBC { get; set; }
+        TEdge EdgeCA { get; set; }
+    }
+
+    /// <summary>Simple serializable edge value using a concrete vertex type.</summary>
+    [Serializable]
+    public struct Edge<TVertex> : IEdge<TVertex> where TVertex : IVertex
+    {
+        public TVertex a, b;
+
+        public Edge(TVertex a, TVertex b)
+        {
+            this.a = a;
+            this.b = b;
+        }
+
+        public TVertex A { get => a; set => a = value; }
+        public TVertex B { get => b; set => b = value; }
+    }
+
+    /// <summary>Polygonal faces can emit caller-selected triangle face types.</summary>
+    public interface IPolygon<TVertex, TTriangle> : IFace<TVertex>
+        where TVertex : IVertex
+    {
+        void GetTriangles(List<TTriangle> output);
+    }
+
+    /// <summary>A triangle is a polygonal face with three typed vertices.</summary>
+    public interface ITriangle<TVertex, TSelf> : IPolygon<TVertex, TSelf>
+        where TVertex : IVertex
+        where TSelf : ITriangle<TVertex, TSelf>
+    {
+        TVertex A { get; set; }
+        TVertex B { get; set; }
+        TVertex C { get; set; }
+    }
+
+    /// <summary>A typed triangle that owns face data and participates as a polygon.</summary>
+    public interface ITriangle<TVertex, TFace, TSelf> : ITriangleData<TFace>, IPolygon<TVertex, TSelf>
+        where TVertex : IVertex
+        where TSelf : ITriangle<TVertex, TFace, TSelf>
+    {
+        TVertex A { get; set; }
+        TVertex B { get; set; }
+        TVertex C { get; set; }
+    }
+
+    /// <summary>A typed triangle that owns face and edge data and participates as a polygon.</summary>
+    public interface ITriangle<TVertex, TFace, TEdge, TSelf> : ITriangleData<TFace, TEdge>, IPolygon<TVertex, TSelf>
+        where TVertex : IVertex
+        where TSelf : ITriangle<TVertex, TFace, TEdge, TSelf>
+    {
+        TVertex A { get; set; }
+        TVertex B { get; set; }
+        TVertex C { get; set; }
+    }
+
+    /// <summary>Generic polygon collection without an indexed vertex store.</summary>
+    [Serializable]
+    public class PolygonMesh<TPolygon>
+    {
+        public List<TPolygon> polygons = new List<TPolygon>();
+    }
+
+    /// <summary>Polygon records with their owned typed vertices.</summary>
+    [Serializable]
+    public class PolygonMesh<TPolygon, TVertex>
+        where TVertex : IVertex
+        where TPolygon : IFace<TVertex>
+    {
+        [Serializable]
+        public struct Polygon
+        {
+            public TPolygon geometry;
+            public List<TVertex> vertices;
+        }
+
+        public List<Polygon> polygons = new List<Polygon>();
+    }
+
+    /// <summary>Polygon records with their owned vertices and face value.</summary>
+    [Serializable]
+    public class PolygonMesh<TPolygon, TVertex, TFace>
+        where TVertex : IVertex
+        where TPolygon : IPolygon<TVertex, TFace>
+    {
+        [Serializable]
+        public struct Polygon
+        {
+            public TPolygon geometry;
+            public List<TVertex> vertices;
+            public TFace face;
+        }
+
+        public List<Polygon> polygons = new List<Polygon>();
+    }
+
+    /// <summary>Cache-local polygon records stored in parallel buffers.</summary>
+    [Serializable]
+    public class PolygonMeshCL<TPolygon>
+    {
+        public List<TPolygon> polygons = new List<TPolygon>();
+    }
+
+    /// <summary>Cache-local polygon and vertex buffers with per-polygon vertex ranges.</summary>
+    [Serializable]
+    public class PolygonMeshCL<TPolygon, TVertex>
+        where TVertex : IVertex
+    {
+        [Serializable]
+        public struct PolygonRange
+        {
+            public int vertexStart;
+            public int vertexCount;
+        }
+
+        public List<TPolygon> polygons = new List<TPolygon>();
+        public List<TVertex> vertices = new List<TVertex>();
+        public List<PolygonRange> polygonRanges = new List<PolygonRange>();
+    }
+
+    /// <summary>Cache-local polygon, vertex, and face buffers aligned by polygon index.</summary>
+    [Serializable]
+    public class PolygonMeshCL<TPolygon, TVertex, TFace>
+        where TVertex : IVertex
+    {
+        [Serializable]
+        public struct PolygonRange
+        {
+            public int vertexStart;
+            public int vertexCount;
+        }
+
+        public List<TPolygon> polygons = new List<TPolygon>();
+        public List<TVertex> vertices = new List<TVertex>();
+        public List<PolygonRange> polygonRanges = new List<PolygonRange>();
+        public List<TFace> faces = new List<TFace>();
+    }
+
+    /// <summary>Triangle collection storing caller-defined triangle records directly.</summary>
+    [Serializable]
+    public class TriangleMesh<TTriangle>
+    {
+        public List<TTriangle> triangles = new List<TTriangle>();
+    }
+
+    /// <summary>Triangle records with their owned face values.</summary>
+    [Serializable]
+    public class TriangleMesh<TTriangle, TFace>
+    {
+        [Serializable]
+        public struct Triangle
+        {
+            public TTriangle geometry;
+            public TFace face;
+        }
+
+        public List<Triangle> triangles = new List<Triangle>();
+    }
+
+    /// <summary>Triangle records with their owned face and edge values.</summary>
+    [Serializable]
+    public class TriangleMesh<TTriangle, TFace, TEdge>
+    {
+        [Serializable]
+        public struct Triangle
+        {
+            public TTriangle geometry;
+            public TFace face;
+            public TEdge edgeAB;
+            public TEdge edgeBC;
+            public TEdge edgeCA;
+        }
+
+        public List<Triangle> triangles = new List<Triangle>();
+    }
+
+    /// <summary>Cache-local triangle records in a contiguous triangle buffer.</summary>
+    [Serializable]
+    public class TriangleMeshCL<TTriangle>
+    {
+        public List<TTriangle> triangles = new List<TTriangle>();
+    }
+
+    /// <summary>Cache-local triangle and face buffers aligned by triangle index.</summary>
+    [Serializable]
+    public class TriangleMeshCL<TTriangle, TFace>
+    {
+        public List<TTriangle> triangles = new List<TTriangle>();
+        public List<TFace> faces = new List<TFace>();
+    }
+
+    /// <summary>Cache-local triangle, face, and edge buffers; each triangle has three consecutive edges.</summary>
+    [Serializable]
+    public class TriangleMeshCL<TTriangle, TFace, TEdge>
+    {
+        public List<TTriangle> triangles = new List<TTriangle>();
+        public List<TFace> faces = new List<TFace>();
+        public List<TEdge> edges = new List<TEdge>();
+    }
+
+    /// <summary>Non-indexed triangle soup grouped into typed three-vertex records.</summary>
+    [Serializable]
+    public class TriangleMeshV<TVertex>
+    {
+        [Serializable]
+        public struct Triangle
+        {
+            public TVertex a;
+            public TVertex b;
+            public TVertex c;
+        }
+
+        public List<Triangle> triangles = new List<Triangle>();
+    }
+
+    /// <summary>Non-indexed triangle records with their owned face values.</summary>
+    [Serializable]
+    public class TriangleMeshV<TVertex, TFace>
+    {
+        [Serializable]
+        public struct Triangle
+        {
+            public TVertex a;
+            public TVertex b;
+            public TVertex c;
+            public TFace face;
+        }
+
+        public List<Triangle> triangles = new List<Triangle>();
+    }
+
+    /// <summary>Non-indexed triangle records with their owned face and edge values.</summary>
+    [Serializable]
+    public class TriangleMeshV<TVertex, TFace, TEdge>
+    {
+        [Serializable]
+        public struct Triangle
+        {
+            public TVertex a;
+            public TVertex b;
+            public TVertex c;
+            public TFace face;
+            public TEdge edgeAB;
+            public TEdge edgeBC;
+            public TEdge edgeCA;
+            [NonSerialized] public bool isManuallyAssigned;
+        }
+
+        public List<Triangle> triangles = new List<Triangle>();
+    }
+
+    /// <summary>Cache-local triangle soup with three consecutive vertices per triangle.</summary>
+    [Serializable]
+    public class TriangleMeshVCL<TVertex>
+    {
+        public List<TVertex> vertices = new List<TVertex>();
+    }
+
+    /// <summary>Cache-local triangle soup; faces align with triangles, each using three vertices.</summary>
+    [Serializable]
+    public class TriangleMeshVCL<TVertex, TFace>
+    {
+        public List<TVertex> vertices = new List<TVertex>();
+        public List<TFace> faces = new List<TFace>();
+    }
+
+    /// <summary>Cache-local triangle soup; each triangle has three vertices, one face, and three edges.</summary>
+    [Serializable]
+    public class TriangleMeshVCL<TVertex, TFace, TEdge>
+    {
+        public List<TVertex> vertices = new List<TVertex>();
+        public List<TFace> faces = new List<TFace>();
+        public List<TEdge> edges = new List<TEdge>();
+    }
+
+    /// <summary>Submesh run in an indexed triangle buffer, mapped to a material ID.</summary>
+    [Serializable]
+    public struct IndexedSubmeshRange
+    {
+        public int indexStart;
+        public int indexCount;
+        public int materialId;
+
+        public IndexedSubmeshRange(int indexStart, int indexCount, int materialId)
+        {
+            this.indexStart = indexStart;
+            this.indexCount = indexCount;
+            this.materialId = materialId;
+        }
+    }
+
+    /// <summary>Typed vertex and flat index buffers ready for Unity mesh construction.</summary>
+    [Serializable]
+    public class IndexedMesh<TVertex> where TVertex : IVertex
+    {
+        public List<TVertex> vertices = new List<TVertex>();
+        public List<int> indices = new List<int>();
+        public List<IndexedSubmeshRange> submeshes = new List<IndexedSubmeshRange>();
+
+        public int AppendVertex(TVertex vertex)
+        {
+            int index = vertices.Count;
+            vertices.Add(vertex);
+            return index;
+        }
+
+        public bool AppendTriangle(int a, int b, int c)
+        {
+            if (a == b || b == c || c == a ||
+                (uint)a >= vertices.Count || (uint)b >= vertices.Count || (uint)c >= vertices.Count)
+                return false;
+            indices.Add(a);
+            indices.Add(b);
+            indices.Add(c);
+            return true;
+        }
+
+        public bool AppendSubmeshRange(int indexStart, int indexCount, int materialId)
+        {
+            if (indexStart < 0 || indexStart % 3 != 0 || indexCount < 0 || indexCount % 3 != 0 ||
+                indexCount > indices.Count || indexStart > indices.Count - indexCount)
+                return false;
+            submeshes.Add(new IndexedSubmeshRange(indexStart, indexCount, materialId));
+            return true;
+        }
+    }
+
     /// <summary>Polygon boundary data that can be enumerated as triangles.</summary>
     public interface IPolygon
     {
@@ -15,22 +369,75 @@ namespace WorldFlow
     public interface IVertex
     {
         Vector3 Position { get; set; }
-        Vector3 Normal { get; set; }
-        Vector4 Tangent { get; set; }
-        Color Color { get; set; }
-        Vector4 UV0 { get; set; }
-        Vector4 UV1 { get; set; }
-        Vector4 UV2 { get; set; }
-        Vector4 UV3 { get; set; }
-        Vector4 UV4 { get; set; }
-        Vector4 UV5 { get; set; }
-        Vector4 UV6 { get; set; }
-        Vector4 UV7 { get; set; }
-        uint AttributeMask { get; set; }
-        uint UVDimensions { get; set; }
-        Vector4 GetUV(int channel);
-        void SetUV(int channel, Vector4 value, int dimension);
-        int GetUVDimension(int channel);
+        Vector3 Normal { get => Vector3.up; set { } }
+        Vector4 Tangent { get => new Vector4(1f, 0f, 0f, 1f); set { } }
+        Color Color { get => Color.white; set { } }
+        Vector4 UV0 { get => Vector4.zero; set { } }
+        Vector4 UV1 { get => Vector4.zero; set { } }
+        Vector4 UV2 { get => Vector4.zero; set { } }
+        Vector4 UV3 { get => Vector4.zero; set { } }
+        Vector4 UV4 { get => Vector4.zero; set { } }
+        Vector4 UV5 { get => Vector4.zero; set { } }
+        Vector4 UV6 { get => Vector4.zero; set { } }
+        Vector4 UV7 { get => Vector4.zero; set { } }
+        uint AttributeMask
+        {
+            get => (uint)(VertexAttributeMask.Normal | VertexAttributeMask.Tangent | VertexAttributeMask.Color);
+            set { }
+        }
+        uint UVDimensions { get => 0u; set { } }
+
+        Vector4 GetUV(int channel)
+        {
+            switch (channel)
+            {
+                case 0: return UV0;
+                case 1: return UV1;
+                case 2: return UV2;
+                case 3: return UV3;
+                case 4: return UV4;
+                case 5: return UV5;
+                case 6: return UV6;
+                case 7: return UV7;
+                default: throw new ArgumentOutOfRangeException(nameof(channel));
+            }
+        }
+
+        void SetUV(int channel, Vector4 value, int dimension)
+        {
+            if (channel < 0 || channel > 7) throw new ArgumentOutOfRangeException(nameof(channel));
+            if (dimension < 1 || dimension > 4) throw new ArgumentOutOfRangeException(nameof(dimension));
+            switch (channel)
+            {
+                case 0: UV0 = value; break;
+                case 1: UV1 = value; break;
+                case 2: UV2 = value; break;
+                case 3: UV3 = value; break;
+                case 4: UV4 = value; break;
+                case 5: UV5 = value; break;
+                case 6: UV6 = value; break;
+                case 7: UV7 = value; break;
+            }
+        }
+
+        int GetUVDimension(int channel)
+        {
+            if (channel < 0 || channel > 7) throw new ArgumentOutOfRangeException(nameof(channel));
+            return (int)((UVDimensions >> (channel * 3)) & 7u);
+        }
+
+        void SetDefaults() => SetDefaults(Vector3.zero);
+
+        /// <summary>Assigns conventional defaults for a new Unity mesh vertex.</summary>
+        void SetDefaults(Vector3 position)
+        {
+            Position = position;
+            Normal = Vector3.up;
+            Tangent = new Vector4(1f, 0f, 0f, 1f);
+            Color = UnityEngine.Color.white;
+            AttributeMask = (uint)(VertexAttributeMask.Normal | VertexAttributeMask.Tangent | VertexAttributeMask.Color);
+            UVDimensions = 0;
+        }
     }
 
     /// <summary>Presence bits for optional Unity vertex streams in MeshVertex.</summary>
@@ -68,6 +475,10 @@ namespace WorldFlow
         {
             this = default;
             this.position = position;
+            normal = Vector3.up;
+            tangent = new Vector4(1f, 0f, 0f, 1f);
+            color = Color.white;
+            attributeMask = (uint)(VertexAttributeMask.Normal | VertexAttributeMask.Tangent | VertexAttributeMask.Color);
         }
 
         public MeshVertex(Vector3 position, Vector3 normal, Vector3 color, Vector2 uv)
@@ -250,7 +661,7 @@ namespace WorldFlow
 
     /// <summary>Triangle face produced where a modifier cannot preserve a quad.</summary>
     [System.Serializable]
-    public struct TriangleFace : IPolygon
+    public class TriangleFace : IPolygon
     {
         public MeshVertex a, b, c;
         public uint color, material;
@@ -390,10 +801,53 @@ namespace WorldFlow
         }
     }
 
+    /// <summary>Intersection helpers for the triangle geometry used throughout MeshCore.</summary>
+    public static class MeshCoreGeometry
+    {
+        public static bool RayIntersectsTriangle(Ray ray, Vector3 a, Vector3 b, Vector3 c, CullMode cullMode,
+            out float distance)
+        {
+            const float epsilon = 0.000001f;
+            Vector3 edgeAB = b - a;
+            Vector3 edgeAC = c - a;
+            Vector3 cross = Vector3.Cross(ray.direction, edgeAC);
+            float determinant = Vector3.Dot(edgeAB, cross);
+            bool culled = cullMode == CullMode.Back
+                ? determinant <= epsilon
+                : cullMode == CullMode.Front ? determinant >= -epsilon : Mathf.Abs(determinant) < epsilon;
+            if (culled)
+            {
+                distance = 0f;
+                return false;
+            }
+
+            float inverseDeterminant = 1f / determinant;
+            Vector3 fromA = ray.origin - a;
+            float u = Vector3.Dot(fromA, cross) * inverseDeterminant;
+            if (u < 0f || u > 1f)
+            {
+                distance = 0f;
+                return false;
+            }
+
+            Vector3 crossFromA = Vector3.Cross(fromA, edgeAB);
+            float v = Vector3.Dot(ray.direction, crossFromA) * inverseDeterminant;
+            if (v < 0f || u + v > 1f)
+            {
+                distance = 0f;
+                return false;
+            }
+
+            distance = Vector3.Dot(edgeAC, crossFromA) * inverseDeterminant;
+            return distance >= 0f;
+        }
+    }
+
     /// <summary>Maps geometry between axis-aligned bounds using center and extent coordinates.</summary>
     public static class BoundsMath
     {
-        public static MeshVertex RemapBounds(MeshVertex vertex, Bounds source, Bounds destination)
+        public static TVertex RemapBounds<TVertex>(TVertex vertex, Bounds source, Bounds destination)
+            where TVertex : struct, IVertex
         {
             Vector3 sourceExtents = source.extents;
             Vector3 destinationExtents = destination.extents;
@@ -401,24 +855,26 @@ namespace WorldFlow
                 sourceExtents.x == 0f ? 0f : destinationExtents.x / sourceExtents.x,
                 sourceExtents.y == 0f ? 0f : destinationExtents.y / sourceExtents.y,
                 sourceExtents.z == 0f ? 0f : destinationExtents.z / sourceExtents.z);
-            vertex.position = RemapBounds(vertex.position, source, destination);
+            vertex.Position = RemapBounds(vertex.Position, source, destination);
 
-            if ((vertex.attributeMask & (uint)VertexAttributeMask.Normal) != 0)
+            if ((vertex.AttributeMask & (uint)VertexAttributeMask.Normal) != 0)
             {
                 Vector3 normal = new Vector3(
-                    scale.x == 0f ? 0f : vertex.normal.x / scale.x,
-                    scale.y == 0f ? 0f : vertex.normal.y / scale.y,
-                    scale.z == 0f ? 0f : vertex.normal.z / scale.z);
-                vertex.normal = normal.sqrMagnitude > 0f ? normal.normalized : Vector3.zero;
+                    scale.x == 0f ? 0f : vertex.Normal.x / scale.x,
+                    scale.y == 0f ? 0f : vertex.Normal.y / scale.y,
+                    scale.z == 0f ? 0f : vertex.Normal.z / scale.z);
+                vertex.Normal = normal.sqrMagnitude > 0f ? normal.normalized : Vector3.zero;
             }
 
-            if ((vertex.attributeMask & (uint)VertexAttributeMask.Tangent) != 0)
+            if ((vertex.AttributeMask & (uint)VertexAttributeMask.Tangent) != 0)
             {
-                Vector3 tangent = Vector3.Scale(new Vector3(vertex.tangent.x, vertex.tangent.y, vertex.tangent.z), scale);
+                Vector4 sourceTangent = vertex.Tangent;
+                Vector3 tangent = Vector3.Scale(
+                    new Vector3(sourceTangent.x, sourceTangent.y, sourceTangent.z), scale);
                 tangent = tangent.sqrMagnitude > 0f ? tangent.normalized : Vector3.zero;
                 float determinant = scale.x * scale.y * scale.z;
-                vertex.tangent = new Vector4(tangent.x, tangent.y, tangent.z,
-                    determinant < 0f ? -vertex.tangent.w : vertex.tangent.w);
+                vertex.Tangent = new Vector4(tangent.x, tangent.y, tangent.z,
+                    determinant < 0f ? -sourceTangent.w : sourceTangent.w);
             }
 
             return vertex;
