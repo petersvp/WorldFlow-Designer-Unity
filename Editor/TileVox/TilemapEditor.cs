@@ -9,6 +9,7 @@ using Object = UnityEngine.Object;
 using TileVox;
 using WorldFlow;
 using PiDev.WorldFlow;
+using WfToolbar = WorldFlow.Editor.UI.WfToolbar;
 
 namespace WorldFlow.Editor.TileVox
 {
@@ -29,11 +30,19 @@ namespace WorldFlow.Editor.TileVox
         private static GUIStyle dropShadowLabelStyle;
         [NonSerialized] private GUIStyle previewToolbarStyle;
         [NonSerialized] private GUIStyle previewToolbarButtonStyle;
-        [NonSerialized] private GUIStyle previewSideButtonStyle;
+        [NonSerialized] private WfToolbar tileTransformToolbar;
+        [NonSerialized] private GUIStyle tileTransformButtonStyle;
+        [NonSerialized] private GUIStyle tileTransformLabelStyle;
         private const float PreviewTileSize = 100f;
         private const float PreviewTileSpacing = 6f;
+        private static readonly Vector3 TileGroundCenter = new Vector3(0.5f, 0f, 0.5f);
         private const float PreviewFieldOfView = 7f;
-        private const float PreviewSideToolbarHeight = 24f;
+        private const float PreviewModeButtonWidth = 34f;
+        private const float PreviewPitchLimit = 65f;
+        private const float TileInspectorLabelWidth = 58f;
+        private const float TileSettingsLabelWidth = 154f;
+        private const float TileTransformToolbarHeight = 22f;
+        private const float BoundaryThreshold = 0.00001f;
 
         private const string TileReorderDragKey = "WorldFlow.TileVox.TilemapEditor.Reorder";
 
@@ -43,10 +52,13 @@ namespace WorldFlow.Editor.TileVox
         private int selectionAnchorIndex = -1;
         private int reorderPressIndex = -1;
         private Vector2 reorderMouseDownPosition;
+        [NonSerialized] private bool pendingReplacementDrag;
+        [NonSerialized] private int[] pendingReplacementTargetIndices;
         [NonSerialized] private Object[] projectSelectionBeforeGalleryClick;
         private Vector2 galleryScroll;
         private Vector2 previewRotation = new Vector2(45f, 30f);
         public float previewToolbarHeight = 36f;
+        public float tileInspectorInset = 8f;
         [SerializeField] private bool showClassification;
         [NonSerialized] private Vector2 previewMouseDownPosition;
         [NonSerialized] private bool previewPointerDragged;
@@ -54,12 +66,13 @@ namespace WorldFlow.Editor.TileVox
         private bool drawWireframe = true;
         private float leftPanelWidth = 278f;
         [SerializeField] private float editAreaHeight = 180f;
-        [SerializeField] private bool[] previewSideVisibility = { true, true, true, true, true, true };
         private Rect editAreaRect;
         private Rect reorderMarkerRect;
         [NonSerialized] private Material previewMaterialSource;
         [NonSerialized] private PreviewRenderUtility preview;
         [NonSerialized] private GameObject previewRoot;
+        [NonSerialized] private GameObject previewPrefab;
+        [NonSerialized] private GameObject previewPrefabSource;
         [NonSerialized] private MeshFilter[] previewPartFilters;
         [NonSerialized] private MeshRenderer[] previewPartRenderers;
         [NonSerialized] private MeshFilter[] previewWireFilters;
@@ -79,6 +92,7 @@ namespace WorldFlow.Editor.TileVox
         {
             public TileMapAsset sourceMap;
             public int[] sourceIndices;
+            public int[] replacementTargetIndices;
         }
 
         private struct PreviewTileDraw
@@ -177,6 +191,8 @@ namespace WorldFlow.Editor.TileVox
                 DestroyImmediate(previewRoot);
                 previewRoot = null;
             }
+            previewPrefab = null;
+            previewPrefabSource = null;
             ClearPreviewCache();
             ClearSelectedWirePreviewMesh();
             previewPartFilters = null;
@@ -447,7 +463,8 @@ namespace WorldFlow.Editor.TileVox
 
             if (Event.current.type == EventType.KeyDown &&
                 (Event.current.keyCode == KeyCode.Delete || Event.current.keyCode == KeyCode.Backspace) &&
-                selectedTileIndices.Count > 0 && !EditorGUIUtility.editingTextField)
+                selectedTileIndices.Count > 0 && !EditorGUIUtility.editingTextField &&
+                EditorGUIUtility.GetObjectPickerControlID() == 0)
             {
                 RemoveSelectedTiles();
                 Event.current.Use();
@@ -551,12 +568,35 @@ namespace WorldFlow.Editor.TileVox
                 GUILayout.ExpandWidth(true));
             HandleEditAreaResize(editAreaRect);
             Rect previewContent = editAreaRect;
-            previewContent.yMin += Mathf.Max(1f, previewToolbarHeight) + PreviewSideToolbarHeight;
+            previewContent.yMin += Mathf.Max(1f, previewToolbarHeight);
             HandlePreviewRotation(previewContent);
             DrawEditArea();
             GUILayout.Space(4f);
             DrawHorizontalSeparator();
             DrawTileNameField();
+            EditorGUILayout.LabelField("Tile settings", EditorStyles.boldLabel);
+            DrawTileModeField();
+            DrawTileBooleanField("Enable UV Processing", TileBooleanSetting.EnableUVGeneration);
+
+            GUILayout.Space(2f);
+            DrawHorizontalSeparator();
+            GUILayout.Space(2f);
+            EditorGUILayout.LabelField("Orientation behavior", EditorStyles.boldLabel);
+            DrawTileBooleanField("Auto Ground Rotation", TileBooleanSetting.AutoGroundRotation);
+            DrawTileBooleanField("Auto Ground Mirroring", TileBooleanSetting.AutoGroundMirroring);
+            DrawTileBooleanField("Auto Wall Rotation", TileBooleanSetting.AutoWallRotation);
+            DrawTileBooleanField("Auto Vertical Mirroring", TileBooleanSetting.AutoVerticalMirroring);
+
+            GUILayout.Space(2f);
+            DrawHorizontalSeparator();
+            GUILayout.Space(2f);
+            DrawPrefabSettings();
+
+            GUILayout.Space(2f);
+            DrawHorizontalSeparator();
+            GUILayout.Space(2f);
+            EditorGUILayout.LabelField("Edit tiles", EditorStyles.boldLabel);
+            DrawTileTransformField();
             GUILayout.EndArea();
         }
 
@@ -871,7 +911,13 @@ namespace WorldFlow.Editor.TileVox
                     return;
                 }
                 projectSelectionBeforeGalleryClick = Selection.objects;
-                SelectTile(tile, tileIndex, current.shift, current.control || current.command);
+                bool hasModifiers = current.shift || current.control || current.command;
+                pendingReplacementDrag = !hasModifiers && selectedTileIndices.Count > 0 &&
+                                         !selectedTileIndices.Contains(tileIndex);
+                pendingReplacementTargetIndices = pendingReplacementDrag
+                    ? selectedTileIndices.ToArray() : null;
+                if (!pendingReplacementDrag)
+                    SelectTile(tile, tileIndex, current.shift, current.control || current.command);
                 reorderPressIndex = tileIndex;
                 reorderMouseDownPosition = current.mousePosition;
                 GUIUtility.hotControl = controlId;
@@ -881,7 +927,7 @@ namespace WorldFlow.Editor.TileVox
                      reorderPressIndex == tileIndex &&
                      (current.mousePosition - reorderMouseDownPosition).sqrMagnitude >= 25f)
             {
-                BeginTileReorderDrag();
+                BeginTileReorderDrag(tileIndex);
                 GUIUtility.hotControl = 0;
                 reorderPressIndex = -1;
                 current.Use();
@@ -889,21 +935,31 @@ namespace WorldFlow.Editor.TileVox
             else if (current.type == EventType.MouseUp && GUIUtility.hotControl == controlId)
             {
                 GUIUtility.hotControl = 0;
+                if (pendingReplacementDrag)
+                {
+                    SelectTile(tile, tileIndex, false, false);
+                    pendingReplacementDrag = false;
+                    pendingReplacementTargetIndices = null;
+                }
                 reorderPressIndex = -1;
                 current.Use();
             }
         }
 
-        private void BeginTileReorderDrag()
+        private void BeginTileReorderDrag(int draggedIndex)
         {
             if (selectedTileIndices.Count == 0) return;
-            selectedTileIndices.Sort();
+            bool replacingSelection = pendingReplacementDrag;
+            if (!replacingSelection) selectedTileIndices.Sort();
             DragAndDrop.PrepareStartDrag();
             var payload = new TileReorderPayload
             {
                 sourceMap = tileMap,
-                sourceIndices = selectedTileIndices.ToArray()
+                sourceIndices = replacingSelection ? new[] { draggedIndex } : selectedTileIndices.ToArray(),
+                replacementTargetIndices = replacingSelection ? pendingReplacementTargetIndices : null
             };
+            pendingReplacementDrag = false;
+            pendingReplacementTargetIndices = null;
             DragAndDrop.SetGenericData(TileReorderDragKey, payload);
             var draggedTiles = new Object[payload.sourceIndices.Length];
             for (int i = 0; i < payload.sourceIndices.Length; i++)
@@ -949,7 +1005,11 @@ namespace WorldFlow.Editor.TileVox
                 {
                     int sourceIndex = payload.sourceIndices[0];
                     if (sourceIndex >= 0 && sourceIndex < tileMap.tiles.Count)
-                        ShowTileDataReplaceMenu(tileMap.tiles[sourceIndex], tileMap.tiles[targetIndex]);
+                    {
+                        Tile source = tileMap.tiles[sourceIndex];
+                        List<Tile> targets = GetReplacementTargets(payload, targetIndex);
+                        ShowTileDataReplaceMenu(source, targets);
+                    }
                 }
                 else
                 {
@@ -962,33 +1022,97 @@ namespace WorldFlow.Editor.TileVox
             }
         }
 
-        private void ShowTileDataReplaceMenu(Tile source, Tile target)
+        private List<Tile> GetReplacementTargets(TileReorderPayload payload, int targetIndex)
         {
-            if (source == null || target == null || source == target) return;
+            var targets = new List<Tile>();
+            if (payload.replacementTargetIndices == null)
+            {
+                if (targetIndex >= 0 && targetIndex < tileMap.tiles.Count &&
+                    tileMap.tiles[targetIndex] != null)
+                    targets.Add(tileMap.tiles[targetIndex]);
+                return targets;
+            }
+
+            foreach (int index in payload.replacementTargetIndices)
+            {
+                if (index < 0 || index >= tileMap.tiles.Count) continue;
+                Tile target = tileMap.tiles[index];
+                if (target != null && !targets.Contains(target)) targets.Add(target);
+            }
+            return targets;
+        }
+
+        private void ShowTileDataReplaceMenu(Tile source, List<Tile> targets)
+        {
+            if (source == null || targets == null || targets.Count == 0) return;
+            targets.RemoveAll(target => target == null || target == source);
+            if (targets.Count == 0) return;
             var menu = new GenericMenu();
-            menu.AddItem(new GUIContent("Mesh"), false, () => CopyTileMeshData(source, target));
-            menu.AddItem(new GUIContent("Collider"), false, () => CopyTileColliderData(source, target));
+            menu.AddItem(new GUIContent("Mesh"), false, () => CopyTileMeshData(source, targets));
+            menu.AddItem(new GUIContent("Collider"), false, () => CopyTileColliderData(source, targets));
             menu.ShowAsContext();
         }
 
-        private void CopyTileMeshData(Tile source, Tile target)
+        private void CopyTileMeshData(Tile source, List<Tile> targets)
         {
-            if (source == null || target == null || source == target) return;
-            Undo.RecordObject(target, "Copy Tile Mesh");
-            target.mainMesh = CloneMainMesh(source.mainMesh);
-            EditorUtility.SetDirty(target);
-            ClearPreviewCache(target);
+            if (source == null || targets == null || targets.Count == 0) return;
+            Undo.RecordObjects(targets.ToArray(), "Copy Tile Mesh");
+            foreach (Tile target in targets)
+            {
+                target.mainMesh = CloneMainMesh(source.mainMesh);
+                EditorUtility.SetDirty(target);
+                ClearPreviewCache(target);
+            }
             Repaint();
         }
 
-        private void CopyTileColliderData(Tile source, Tile target)
+        private void CopyTileColliderData(Tile source, List<Tile> targets)
         {
-            if (source == null || target == null || source == target) return;
-            Undo.RecordObject(target, "Copy Tile Collider");
-            target.collisionMesh = CloneColliderMesh(source.collisionMesh);
-            EditorUtility.SetDirty(target);
-            ClearPreviewCache(target);
+            if (source == null || targets == null || targets.Count == 0) return;
+            Tile.ColliderMeshComponents colliderMesh = source.hasCustomCollider
+                ? CloneColliderMesh(source.collisionMesh)
+                : ConvertMainMeshToCollider(source);
+            Undo.RecordObjects(targets.ToArray(), "Copy Tile Collider");
+            foreach (Tile target in targets)
+            {
+                target.collisionMesh = CloneColliderMesh(colliderMesh);
+                target.hasCustomCollider = true;
+                EditorUtility.SetDirty(target);
+                ClearPreviewCache(target);
+            }
             Repaint();
+        }
+
+        private static Tile.ColliderMeshComponents ConvertMainMeshToCollider(Tile source)
+        {
+            return new Tile.ColliderMeshComponents
+            {
+                center = ConvertMainPartToCollider(source, 0),
+                positiveX = ConvertMainPartToCollider(source, 1),
+                negativeX = ConvertMainPartToCollider(source, 2),
+                positiveY = ConvertMainPartToCollider(source, 3),
+                negativeY = ConvertMainPartToCollider(source, 4),
+                positiveZ = ConvertMainPartToCollider(source, 5),
+                negativeZ = ConvertMainPartToCollider(source, 6)
+            };
+        }
+
+        private static TriangleMeshV<Vector3> ConvertMainPartToCollider(Tile source, int part)
+        {
+            var collider = new TriangleMeshV<Vector3>();
+            if (source.mainMesh == null) return collider;
+            TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> mesh = GetTilePart(source, part);
+            if (mesh == null || mesh.triangles == null) return collider;
+            foreach (TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle triangle in mesh.triangles)
+            {
+                collider.triangles.Add(new TriangleMeshV<Vector3>.Triangle
+                {
+                    a = triangle.a.position,
+                    b = triangle.b.position,
+                    c = triangle.c.position
+                });
+            }
+            return collider;
         }
 
         private static Tile.MainMeshComponents CloneMainMesh(Tile.MainMeshComponents source)
@@ -1417,7 +1541,8 @@ namespace WorldFlow.Editor.TileVox
                 if ((current.mousePosition - previewMouseDownPosition).sqrMagnitude >= 9f)
                     previewPointerDragged = true;
                 previewRotation.x += current.delta.x;
-                previewRotation.y = Mathf.Clamp(previewRotation.y + current.delta.y, -30f, 30f);
+                previewRotation.y = Mathf.Clamp(previewRotation.y + current.delta.y,
+                    -PreviewPitchLimit, PreviewPitchLimit);
                 current.Use();
                 Repaint();
             }
@@ -1434,40 +1559,41 @@ namespace WorldFlow.Editor.TileVox
         private void DrawEditArea()
         {
             if (editAreaRect.width <= 0f || editAreaRect.height <= 0f) return;
+            EditorGUI.DrawRect(editAreaRect, GetAppearanceColor(false));
             float toolbarHeight = Mathf.Max(1f, previewToolbarHeight);
             if (previewToolbarStyle == null)
                 previewToolbarStyle = new GUIStyle(EditorStyles.toolbar);
             if (previewToolbarButtonStyle == null)
                 previewToolbarButtonStyle = new GUIStyle(EditorStyles.toolbarButton);
-            if (previewSideButtonStyle == null)
-                previewSideButtonStyle = new GUIStyle(EditorStyles.toolbarButton)
-                {
-                    fixedHeight = PreviewSideToolbarHeight - 2f
-                };
             previewToolbarStyle.fixedHeight = toolbarHeight;
             previewToolbarButtonStyle.fixedHeight = toolbarHeight - 2f;
-            EditorGUI.DrawRect(editAreaRect, GetAppearanceColor(false));
+
             Rect toolbar = new Rect(editAreaRect.x, editAreaRect.y, editAreaRect.width, toolbarHeight);
             GUI.Box(toolbar, GUIContent.none, previewToolbarStyle);
-            const float iconButtonWidth = 34f;
-            bool nextDrawWireframe = GUI.Toggle(new Rect(toolbar.x, toolbar.y, iconButtonWidth, toolbarHeight),
-                drawWireframe, WorldFlowIcons.Get("wfWirePreview", "Wire", "Wireframe", ContentType.Icon),
+            bool nextDrawWireframe = GUI.Toggle(
+                new Rect(toolbar.x, toolbar.y, PreviewModeButtonWidth, toolbarHeight), drawWireframe,
+                WorldFlowIcons.Get("wfWirePreview", "Wire", "Wireframe", ContentType.Icon),
                 previewToolbarButtonStyle);
             if (nextDrawWireframe != drawWireframe)
             {
                 drawWireframe = nextDrawWireframe;
                 InvalidateGalleryPreviewTextures();
             }
-            bool nextDrawCollider = GUI.Toggle(new Rect(toolbar.x + iconButtonWidth, toolbar.y,
-                iconButtonWidth, toolbarHeight), drawCollider,
-                WorldFlowIcons.Get("wfHull", "Collider", "Collider", ContentType.Icon), previewToolbarButtonStyle);
+
+            bool nextDrawCollider = GUI.Toggle(
+                new Rect(toolbar.x + PreviewModeButtonWidth, toolbar.y,
+                    PreviewModeButtonWidth, toolbarHeight), drawCollider,
+                WorldFlowIcons.Get("wfHull", "Collider", "Collider", ContentType.Icon),
+                previewToolbarButtonStyle);
             if (nextDrawCollider != drawCollider)
             {
                 drawCollider = nextDrawCollider;
                 InvalidateGalleryPreviewTextures();
             }
-            bool nextShowClassification = GUI.Toggle(new Rect(toolbar.x + iconButtonWidth * 2f, toolbar.y,
-                iconButtonWidth, toolbarHeight), showClassification,
+
+            bool nextShowClassification = GUI.Toggle(
+                new Rect(toolbar.x + PreviewModeButtonWidth * 2f, toolbar.y,
+                    PreviewModeButtonWidth, toolbarHeight), showClassification,
                 WorldFlowIcons.Get("Face", "Face", "Show tile side classification colors", ContentType.Icon),
                 previewToolbarButtonStyle);
             if (nextShowClassification != showClassification)
@@ -1476,27 +1602,8 @@ namespace WorldFlow.Editor.TileVox
                 InvalidateGalleryPreviewTextures();
             }
 
-            Rect sideToolbar = new Rect(editAreaRect.x, toolbar.yMax, editAreaRect.width,
-                PreviewSideToolbarHeight);
-            EditorGUI.DrawRect(sideToolbar, new Color(0.25f, 0.25f, 0.25f, 0.35f));
-            EnsurePreviewSideVisibility();
-            for (int i = 0; i < PreviewSideColors.Length; i++)
-            {
-                Rect sideButton = new Rect(sideToolbar.x + iconButtonWidth * i, sideToolbar.y,
-                    iconButtonWidth, sideToolbar.height);
-                Color previousBackground = GUI.backgroundColor;
-                GUI.backgroundColor = Color.Lerp(Color.gray, PreviewSideColors[i], 0.3f);
-                bool visible = GUI.Toggle(sideButton, previewSideVisibility[i], PartNames[i + 1],
-                    previewSideButtonStyle);
-                GUI.backgroundColor = previousBackground;
-                if (visible == previewSideVisibility[i]) continue;
-                previewSideVisibility[i] = visible;
-                ClearSelectedWirePreviewMesh();
-                InvalidateGalleryPreviewTextures();
-            }
-
             Rect content = editAreaRect;
-            content.yMin += toolbarHeight + PreviewSideToolbarHeight;
+            content.yMin += toolbarHeight;
             Color backgroundColor = GetAppearanceColor(false);
             EditorGUI.DrawRect(content, backgroundColor);
             if (Event.current.type != EventType.Repaint) return;
@@ -1521,32 +1628,49 @@ namespace WorldFlow.Editor.TileVox
                 if (drawCollider) DrawColliderPreviewOverlay(content, selectedTile);
             }
         }
-        private void EnsurePreviewSideVisibility()
+        internal static bool TryGetPreviewRotation(Tile tile, out Vector2 rotation)
         {
-            if (previewSideVisibility != null && previewSideVisibility.Length == PartNames.Length - 1) return;
-            previewSideVisibility = new bool[PartNames.Length - 1];
-            for (int i = 0; i < previewSideVisibility.Length; i++) previewSideVisibility[i] = true;
+            rotation = default;
+            TilemapEditor fallback = null;
+            foreach (TilemapEditor editor in Resources.FindObjectsOfTypeAll<TilemapEditor>())
+            {
+                if (editor == null || editor.tileMap == null || editor.tileMap.tiles == null ||
+                    !editor.tileMap.tiles.Contains(tile)) continue;
+                if (editor.selectedTile == tile)
+                {
+                    rotation = editor.previewRotation;
+                    return true;
+                }
+                if (fallback == null) fallback = editor;
+            }
+            if (fallback == null) return false;
+            rotation = fallback.previewRotation;
+            return true;
         }
 
         private bool IsPreviewPartVisible(int part)
         {
-            if (part <= 0) return true;
-            EnsurePreviewSideVisibility();
-            return previewSideVisibility[part - 1];
+            return true;
         }
 
         private void DrawHorizontalSeparator()
         {
-            Rect separator = GUILayoutUtility.GetRect(1f, 1f, GUILayout.ExpandWidth(true));
+            Rect separator = GUILayoutUtility.GetRect(0f, 1f, GUILayout.ExpandWidth(true));
             EditorGUI.DrawRect(separator, new Color(0.25f, 0.25f, 0.25f, 0.7f));
         }
 
         private void DrawTileNameField()
         {
             bool canEdit = selectedTile != null && selectedTileIndices.Count == 1;
+            Rect row = GUILayoutUtility.GetRect(0f, EditorGUIUtility.singleLineHeight,
+                GUILayout.ExpandWidth(true));
+            float inset = Mathf.Max(0f, tileInspectorInset);
+            Rect label = new Rect(row.x + inset, row.y, TileInspectorLabelWidth, row.height);
+            Rect field = new Rect(label.xMax, row.y, Mathf.Max(0f, row.xMax - label.xMax), row.height);
             EditorGUI.BeginDisabledGroup(!canEdit);
             EditorGUI.BeginChangeCheck();
-            string nextName = EditorGUILayout.TextField("Name", canEdit ? selectedTile.name : string.Empty);
+            EditorGUI.LabelField(label, "Name");
+            string nextName = EditorGUI.TextField(field, canEdit ? selectedTile.name : string.Empty);
             if (EditorGUI.EndChangeCheck() && canEdit)
             {
                 Undo.RecordObject(selectedTile, "Rename Tile");
@@ -1555,6 +1679,242 @@ namespace WorldFlow.Editor.TileVox
                 EditorApplication.RepaintProjectWindow();
             }
             EditorGUI.EndDisabledGroup();
+        }
+
+        private void DrawTileModeField()
+        {
+            bool canEdit = tileMap != null && tileMap.tiles != null && selectedTileIndices.Count > 0;
+            bool allVolume = canEdit;
+            bool allCap = canEdit;
+            if (canEdit)
+            {
+                foreach (int index in selectedTileIndices)
+                {
+                    if (index < 0 || index >= tileMap.tiles.Count || tileMap.tiles[index] == null) continue;
+                    allVolume &= tileMap.tiles[index].tileMode == TileMode.Volume;
+                    allCap &= tileMap.tiles[index].tileMode == TileMode.Cap;
+                }
+            }
+
+            Rect row = GUILayoutUtility.GetRect(0f, EditorGUIUtility.singleLineHeight,
+                GUILayout.ExpandWidth(true));
+            Rect label = new Rect(row.x, row.y, TileInspectorLabelWidth, row.height);
+            float buttonStart = label.xMax;
+            float volumeWidth = EditorStyles.miniButtonLeft.CalcSize(new GUIContent("Volume")).x;
+            float capWidth = EditorStyles.miniButtonRight.CalcSize(new GUIContent("Cap")).x;
+            Rect volumeRect = new Rect(buttonStart, row.y, volumeWidth, row.height);
+            Rect capRect = new Rect(volumeRect.xMax, row.y, capWidth, row.height);
+
+            EditorGUI.BeginDisabledGroup(!canEdit);
+            EditorGUI.LabelField(label, "Tile mode: ");
+            bool previousMixedValue = EditorGUI.showMixedValue;
+            EditorGUI.showMixedValue = !allVolume && !allCap;
+            bool nextVolume = GUI.Toggle(volumeRect, allVolume, "Volume", EditorStyles.miniButtonLeft);
+            bool nextCap = GUI.Toggle(capRect, allCap, "Cap", EditorStyles.miniButtonRight);
+            EditorGUI.showMixedValue = previousMixedValue;
+            EditorGUI.EndDisabledGroup();
+            if (!canEdit) return;
+            if (nextVolume && !allVolume)
+                TileEditor.SetTileMode(GetSelectedTileAssets(), TileMode.Volume);
+            else if (nextCap && !allCap)
+                TileEditor.SetTileMode(GetSelectedTileAssets(), TileMode.Cap);
+        }
+
+        private void DrawTileTransformField()
+        {
+            bool canEdit = tileMap != null && tileMap.tiles != null && selectedTileIndices.Count > 0;
+            if (tileTransformToolbar == null)
+            {
+                tileTransformToolbar = new WfToolbar(TileTransformToolbarHeight)
+                {
+                    HorizontalPadding = Mathf.Max(0f, tileInspectorInset)
+                };
+                tileTransformButtonStyle = tileTransformToolbar.CreateButtonStyle(GUI.skin.button);
+                tileTransformLabelStyle = new GUIStyle(EditorStyles.miniLabel)
+                {
+                    margin = new RectOffset(0, 0, 0, 0)
+                };
+            }
+
+            tileTransformToolbar.HorizontalPadding = Mathf.Max(0f, tileInspectorInset);
+            EditorGUI.BeginDisabledGroup(!canEdit);
+            GUILayout.BeginHorizontal(tileTransformToolbar.BackgroundStyle,
+                GUILayout.ExpandWidth(true), GUILayout.Height(TileTransformToolbarHeight));
+            tileTransformToolbar.Label("Mirror", tileTransformLabelStyle);
+            if (tileTransformToolbar.Button(new GUIContent("H", "Mirror horizontally"),
+                    tileTransformButtonStyle))
+                TileEditor.MirrorHorizontal(GetSelectedTileAssets());
+            if (tileTransformToolbar.Button(new GUIContent("V", "Mirror vertically"),
+                    tileTransformButtonStyle))
+                TileEditor.MirrorVertical(GetSelectedTileAssets());
+            tileTransformToolbar.Space();
+            tileTransformToolbar.Label("Rot", tileTransformLabelStyle);
+            if (tileTransformToolbar.Button(new GUIContent("X", "Rotate 90 degrees around X"),
+                    tileTransformButtonStyle))
+                TileEditor.RotateX(GetSelectedTileAssets());
+            if (tileTransformToolbar.Button(new GUIContent("Y", "Rotate 90 degrees around Y"),
+                    tileTransformButtonStyle))
+                TileEditor.RotateY(GetSelectedTileAssets());
+            if (tileTransformToolbar.Button(new GUIContent("Z", "Rotate 90 degrees around Z"),
+                    tileTransformButtonStyle))
+                TileEditor.RotateZ(GetSelectedTileAssets());
+            GUILayout.EndHorizontal();
+            EditorGUI.EndDisabledGroup();
+        }
+
+        private void DrawPrefabSettings()
+        {
+            EditorGUILayout.LabelField("Prefab spawning", EditorStyles.boldLabel);
+            Tile tile = selectedTile;
+            Tile.TilePrefabSettings settings = tile != null ? tile.prefabSettings : null;
+            GetPrefabSettingsRow("Prefab", out Rect prefabField);
+            EditorGUI.BeginDisabledGroup(tile == null);
+            EditorGUI.BeginChangeCheck();
+            GameObject nextPrefab = (GameObject)EditorGUI.ObjectField(prefabField,
+                settings != null ? settings.prefab : null, typeof(GameObject), false);
+            bool prefabChanged = EditorGUI.EndChangeCheck();
+            if (prefabChanged)
+            {
+                Undo.RecordObject(tile, "Set Tile Prefab");
+                if (settings == null)
+                    tile.prefabSettings = settings = new Tile.TilePrefabSettings();
+                settings.prefab = nextPrefab;
+                EditorUtility.SetDirty(tile);
+                Repaint();
+            }
+            EditorGUI.EndDisabledGroup();
+            if (prefabChanged || tile == null || settings == null || settings.prefab == null) return;
+
+            Vector3 nextOffset = settings.offset;
+            Vector3 nextScale = settings.scale;
+            bool nextAutoRotate = settings.autoRotate;
+            EditorGUI.BeginChangeCheck();
+            nextOffset = DrawPrefabVectorField("Offset", nextOffset);
+            nextScale = DrawPrefabVectorField("Scale", nextScale);
+            GetPrefabSettingsRow("Auto Rotate", out Rect rotateField);
+            nextAutoRotate = EditorGUI.Toggle(rotateField, nextAutoRotate);
+            if (!EditorGUI.EndChangeCheck()) return;
+
+            Undo.RecordObject(tile, "Edit Tile Prefab Settings");
+            settings.offset = nextOffset;
+            settings.scale = nextScale;
+            settings.autoRotate = nextAutoRotate;
+            EditorUtility.SetDirty(tile);
+            Repaint();
+        }
+
+        private void GetPrefabSettingsRow(string label, out Rect fieldRect)
+        {
+            Rect row = GUILayoutUtility.GetRect(0f, EditorGUIUtility.singleLineHeight,
+                GUILayout.ExpandWidth(true));
+            Rect labelRect = new Rect(row.x + tileInspectorInset, row.y,
+                TileInspectorLabelWidth, row.height);
+            fieldRect = new Rect(labelRect.xMax, row.y,
+                Mathf.Max(0f, row.xMax - labelRect.xMax), row.height);
+            EditorGUI.LabelField(labelRect, label);
+        }
+
+        private Vector3 DrawPrefabVectorField(string label, Vector3 value)
+        {
+            GetPrefabSettingsRow(label, out Rect fieldRect);
+            return EditorGUI.Vector3Field(fieldRect, GUIContent.none, value);
+        }
+
+        private enum TileBooleanSetting
+        {
+            EnableUVGeneration,
+            AutoGroundRotation,
+            AutoGroundMirroring,
+            AutoWallRotation,
+            AutoVerticalMirroring
+        }
+
+        private void DrawTileBooleanField(string label, TileBooleanSetting setting)
+        {
+            bool canEdit = tileMap != null && tileMap.tiles != null && selectedTileIndices.Count > 0;
+            bool value = false;
+            bool mixed = false;
+            bool hasValue = false;
+            if (canEdit)
+            {
+                foreach (int index in selectedTileIndices)
+                {
+                    if (index < 0 || index >= tileMap.tiles.Count || tileMap.tiles[index] == null) continue;
+                    bool tileValue = GetTileBooleanValue(tileMap.tiles[index], setting);
+                    if (!hasValue)
+                    {
+                        value = tileValue;
+                        hasValue = true;
+                    }
+                    else if (value != tileValue)
+                    {
+                        mixed = true;
+                    }
+                }
+            }
+
+            Rect row = GUILayoutUtility.GetRect(0f, EditorGUIUtility.singleLineHeight,
+                GUILayout.ExpandWidth(true));
+            float inset = Mathf.Max(0f, tileInspectorInset);
+            Rect labelRect = new Rect(row.x + inset, row.y,
+                TileSettingsLabelWidth, row.height);
+            Rect toggleRect = new Rect(labelRect.xMax, row.y,
+                Mathf.Max(0f, row.xMax - labelRect.xMax), row.height);
+            EditorGUI.LabelField(labelRect, label);
+            EditorGUI.BeginDisabledGroup(!canEdit);
+            bool previousMixedValue = EditorGUI.showMixedValue;
+            EditorGUI.showMixedValue = mixed;
+            EditorGUI.BeginChangeCheck();
+            bool nextValue = EditorGUI.Toggle(toggleRect, value);
+            bool changed = EditorGUI.EndChangeCheck();
+            EditorGUI.showMixedValue = previousMixedValue;
+            EditorGUI.EndDisabledGroup();
+            if (!changed || !canEdit) return;
+
+            List<Tile> tiles = GetSelectedTileAssets();
+            Undo.RecordObjects(tiles.ToArray(), "Set Tile " + label);
+            foreach (Tile tile in tiles)
+            {
+                SetTileBooleanValue(tile, setting, nextValue);
+                EditorUtility.SetDirty(tile);
+            }
+        }
+
+        private static bool GetTileBooleanValue(Tile tile, TileBooleanSetting setting)
+        {
+            switch (setting)
+            {
+                case TileBooleanSetting.EnableUVGeneration: return tile.enableUVGeneration;
+                case TileBooleanSetting.AutoGroundRotation: return tile.autoGroundRotation;
+                case TileBooleanSetting.AutoGroundMirroring: return tile.autoGroundMirroring;
+                case TileBooleanSetting.AutoWallRotation: return tile.autoWallRotation;
+                case TileBooleanSetting.AutoVerticalMirroring: return tile.autoVerticalMirroring;
+                default: return false;
+            }
+        }
+
+        private static void SetTileBooleanValue(Tile tile, TileBooleanSetting setting, bool value)
+        {
+            switch (setting)
+            {
+                case TileBooleanSetting.EnableUVGeneration: tile.enableUVGeneration = value; break;
+                case TileBooleanSetting.AutoGroundRotation: tile.autoGroundRotation = value; break;
+                case TileBooleanSetting.AutoGroundMirroring: tile.autoGroundMirroring = value; break;
+                case TileBooleanSetting.AutoWallRotation: tile.autoWallRotation = value; break;
+                case TileBooleanSetting.AutoVerticalMirroring: tile.autoVerticalMirroring = value; break;
+            }
+        }
+
+        private List<Tile> GetSelectedTileAssets()
+        {
+            var selectedTiles = new List<Tile>(selectedTileIndices.Count);
+            foreach (int index in selectedTileIndices)
+            {
+                if (index < 0 || index >= tileMap.tiles.Count) continue;
+                Tile tile = tileMap.tiles[index];
+                if (tile != null) selectedTiles.Add(tile);
+            }
+            return selectedTiles;
         }
 
         private void DrawColliderPreviewOverlay(Rect rect, Tile tile)
@@ -1573,8 +1933,6 @@ namespace WorldFlow.Editor.TileVox
                     Vector2 a = ProjectPreviewPoint(triangle.a, rect, out _) - rect.position;
                     Vector2 b = ProjectPreviewPoint(triangle.b, rect, out _) - rect.position;
                     Vector2 c = ProjectPreviewPoint(triangle.c, rect, out _) - rect.position;
-                    Handles.color = new Color(0.1f, 1f, 0.1f, 0.3f);
-                    Handles.DrawAAConvexPolygon(a, b, c);
                     Handles.color = new Color(0.1f, 1f, 0.1f, 0.9f);
                     Handles.DrawAAPolyLine(1.5f, a, b, c, a);
                 }
@@ -1648,13 +2006,16 @@ namespace WorldFlow.Editor.TileVox
                 previewRoot.transform.SetPositionAndRotation(
                     rotation * new Vector3(-0.5f, -0.5f, -0.5f), rotation);
                 previewRoot.transform.localScale = Vector3.one;
+                ConfigurePrefabPreview(tile, editArea);
+                bool capMode = tile != null && tile.tileMode == TileMode.Cap;
                 List<Mesh> meshes = wireOnly ? null : GetPreviewPartMeshes(tile);
                 for (int i = 0; i < previewPartRenderers.Length; i++)
                 {
+                    bool visible = capMode || IsPreviewPartVisible(i);
                     if (!wireOnly) previewPartFilters[i].sharedMesh = meshes[i];
                     previewPartRenderers[i].sharedMaterial = showClassification
                         ? previewMaterials[i] : previewMaterials[0];
-                    previewPartRenderers[i].enabled = !wireOnly && IsPreviewPartVisible(i) && meshes[i] != null;
+                    previewPartRenderers[i].enabled = !wireOnly && visible && meshes[i] != null;
                 }
                 List<Mesh> wires = wireOnly ? null : GetPreviewWireMeshes(tile);
                 for (int i = 0; i < previewWireRenderers.Length; i++)
@@ -1666,7 +2027,8 @@ namespace WorldFlow.Editor.TileVox
                     previewWireRenderers[i].sharedMaterial = wireMaterial;
                     previewWireRenderers[i].enabled =
                         (wireOnly || drawWireframe) &&
-                        IsPreviewPartVisible(i) && wireMesh != null && wireMaterial != null;
+                        (capMode || IsPreviewPartVisible(i)) &&
+                        wireMesh != null && wireMaterial != null;
                 }
                 preview.Render(
                     allowScriptableRenderPipeline: true,
@@ -1696,6 +2058,35 @@ namespace WorldFlow.Editor.TileVox
                 EditorApplication.RepaintProjectWindow();
             }
             return rendered;
+        }
+
+        private void ConfigurePrefabPreview(Tile tile, bool editArea)
+        {
+            bool showPrefab = editArea && tile != null && tile == selectedTile &&
+                              selectedTileIndices.Count == 1;
+            Tile.TilePrefabSettings settings = tile != null ? tile.prefabSettings : null;
+            GameObject source = settings != null ? settings.prefab : null;
+            if (previewPrefabSource != source)
+            {
+                if (previewPrefab != null) DestroyImmediate(previewPrefab);
+                previewPrefab = null;
+                previewPrefabSource = source;
+                if (source != null)
+                {
+                    previewPrefab = Object.Instantiate(source, previewRoot.transform, false);
+                    previewPrefab.name = source.name + " (TileVox Preview)";
+                    previewPrefab.hideFlags = HideFlags.HideAndDontSave;
+                }
+            }
+
+            if (!showPrefab || previewPrefab == null)
+            {
+                if (previewPrefab != null) previewPrefab.SetActive(false);
+                return;
+            }
+            previewPrefab.transform.localPosition = TileGroundCenter + settings.offset;
+            previewPrefab.transform.localScale = settings.scale;
+            previewPrefab.SetActive(true);
         }
 
         internal static Texture2D GetTileAssetPreview(Tile tile, int width, int height)
@@ -1779,8 +2170,10 @@ namespace WorldFlow.Editor.TileVox
             if (previewPartMeshes.TryGetValue(tile, out List<Mesh> cached)) return cached;
 
             var meshes = new List<Mesh>(PartNames.Length);
+            bool capMode = tile.tileMode == TileMode.Cap;
+            bool? deleteMarked = capMode ? false : (bool?)null;
             for (int i = 0; i < PartNames.Length; i++)
-                meshes.Add(CreatePreviewPartMesh(tile, i));
+                meshes.Add(CreatePreviewPartMesh(tile, i, deleteMarked));
             previewPartMeshes[tile] = meshes;
             return meshes;
         }
@@ -1790,8 +2183,10 @@ namespace WorldFlow.Editor.TileVox
             if (previewWireMeshes == null) previewWireMeshes = new Dictionary<Tile, List<Mesh>>();
             if (previewWireMeshes.TryGetValue(tile, out List<Mesh> cached)) return cached;
             var meshes = new List<Mesh>(PartNames.Length);
+            bool capMode = tile.tileMode == TileMode.Cap;
+            bool? deleteMarked = capMode ? false : (bool?)null;
             for (int i = 0; i < PartNames.Length; i++)
-                meshes.Add(CreatePreviewWireMesh(tile, i));
+                meshes.Add(CreatePreviewWireMesh(tile, i, deleteMarked));
             previewWireMeshes[tile] = meshes;
             return meshes;
         }
@@ -1837,7 +2232,7 @@ namespace WorldFlow.Editor.TileVox
                 List<Mesh> tileWires = GetPreviewWireMeshes(selected);
                 for (int part = 0; part < tileWires.Count; part++)
                 {
-                    if (!IsPreviewPartVisible(part)) continue;
+                    if (selected.tileMode != TileMode.Cap && !IsPreviewPartVisible(part)) continue;
                     Mesh tileWire = tileWires[part];
                     if (tileWire == null) continue;
                     int vertexOffset = vertices.Count;
@@ -1870,18 +2265,34 @@ namespace WorldFlow.Editor.TileVox
 
         internal static Mesh CreatePreviewPartMesh(Tile tile, int part)
         {
-                TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> partMesh = GetTilePart(tile, part);
+            return CreatePreviewPartMesh(tile, part, null);
+        }
+
+        internal static Mesh CreatePreviewPartMesh(Tile tile, int part, bool deleteMarked)
+        {
+            return CreatePreviewPartMesh(tile, part, (bool?)deleteMarked);
+        }
+
+        private static Mesh CreatePreviewPartMesh(Tile tile, int part, bool? deleteMarked)
+        {
+            TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> partMesh = GetTilePart(tile, part);
             if (partMesh == null || partMesh.triangles == null || partMesh.triangles.Count == 0) return null;
-            int vertexCount = partMesh.triangles.Count * 3;
+            int triangleCount = 0;
+            foreach (TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle triangle in partMesh.triangles)
+                if (IncludePreviewTriangle(triangle, deleteMarked)) triangleCount++;
+            if (triangleCount == 0) return null;
+            int vertexCount = triangleCount * 3;
             var vertices = new Vector3[vertexCount];
             var normals = new Vector3[vertexCount];
             var tangents = new Vector4[vertexCount];
             var uv1 = new List<Vector4>(vertexCount);
             var indices = new int[vertexCount];
+            int outputTriangle = 0;
             for (int i = 0; i < partMesh.triangles.Count; i++)
             {
                 TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle triangle = partMesh.triangles[i];
-                int vertex = i * 3;
+                if (!IncludePreviewTriangle(triangle, deleteMarked)) continue;
+                int vertex = outputTriangle++ * 3;
                 vertices[vertex] = triangle.a.position;
                 vertices[vertex + 1] = triangle.b.position;
                 vertices[vertex + 2] = triangle.c.position;
@@ -1913,6 +2324,13 @@ namespace WorldFlow.Editor.TileVox
             return mesh;
         }
 
+        private static bool IncludePreviewTriangle(
+            TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle triangle, bool? deleteMarked)
+        {
+            if (deleteMarked.HasValue && triangle.face.isMarkedForDeletion != deleteMarked.Value) return false;
+            return true;
+        }
+
         private static void AddLegacyUv(List<Vector4> uv1, Vector3 position, Vector3 absoluteNormal)
         {
             Vector2 uv;
@@ -1927,15 +2345,31 @@ namespace WorldFlow.Editor.TileVox
 
         internal static Mesh CreatePreviewWireMesh(Tile tile, int part)
         {
+            return CreatePreviewWireMesh(tile, part, null);
+        }
+
+        internal static Mesh CreatePreviewWireMesh(Tile tile, int part, bool deleteMarked)
+        {
+            return CreatePreviewWireMesh(tile, part, (bool?)deleteMarked);
+        }
+
+        private static Mesh CreatePreviewWireMesh(Tile tile, int part, bool? deleteMarked)
+        {
             TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge> partMesh = GetTilePart(tile, part);
             if (partMesh == null || partMesh.triangles == null || partMesh.triangles.Count == 0) return null;
-            int vertexCount = partMesh.triangles.Count * 3;
+            int triangleCount = 0;
+            foreach (TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle triangle in partMesh.triangles)
+                if (IncludePreviewTriangle(triangle, deleteMarked)) triangleCount++;
+            if (triangleCount == 0) return null;
+            int vertexCount = triangleCount * 3;
             var vertices = new Vector3[vertexCount];
-            var lines = new int[partMesh.triangles.Count * 6];
+            var lines = new int[triangleCount * 6];
+            int outputTriangle = 0;
             for (int i = 0; i < partMesh.triangles.Count; i++)
             {
                 TriangleMeshV<Tile.Vertex, Tile.Face, Tile.Edge>.Triangle triangle = partMesh.triangles[i];
-                int vertex = i * 3;
+                if (!IncludePreviewTriangle(triangle, deleteMarked)) continue;
+                int vertex = outputTriangle++ * 3;
                 Vector3 a = triangle.a.position;
                 Vector3 b = triangle.b.position;
                 Vector3 c = triangle.c.position;
@@ -1943,7 +2377,7 @@ namespace WorldFlow.Editor.TileVox
                 vertices[vertex] = a + offset;
                 vertices[vertex + 1] = b + offset;
                 vertices[vertex + 2] = c + offset;
-                int line = i * 6;
+                int line = (vertex / 3) * 6;
                 lines[line] = vertex;
                 lines[line + 1] = vertex + 1;
                 lines[line + 2] = vertex + 1;
@@ -2280,6 +2714,7 @@ namespace WorldFlow.Editor.TileVox
         private static void AssignTileColliderParts(Tile tile, Bounds bounds, IList<TriangleFace> triangles)
         {
             if (tile.collisionMesh == null) tile.collisionMesh = new Tile.ColliderMeshComponents();
+            tile.hasCustomCollider = true;
             for (int part = 0; part < PartNames.Length; part++)
             {
                 TriangleMeshV<Vector3> mesh = GetTileColliderPart(tile, part);
@@ -2306,6 +2741,7 @@ namespace WorldFlow.Editor.TileVox
 
         internal static TriangleMeshV<Vector3> GetTileColliderPart(Tile tile, int part)
         {
+            if (tile == null || tile.collisionMesh == null) return null;
             switch (part)
             {
                 case 1: return tile.collisionMesh.positiveX;
@@ -2320,6 +2756,8 @@ namespace WorldFlow.Editor.TileVox
 
         internal static void SetTileColliderPart(Tile tile, int part, TriangleMeshV<Vector3> mesh)
         {
+            if (tile == null) return;
+            if (tile.collisionMesh == null) tile.collisionMesh = new Tile.ColliderMeshComponents();
             switch (part)
             {
                 case 1: tile.collisionMesh.positiveX = mesh; break;

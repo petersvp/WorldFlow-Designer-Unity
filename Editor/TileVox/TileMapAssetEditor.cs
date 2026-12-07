@@ -26,6 +26,7 @@ namespace WorldFlow.Editor.TileVox
         }
     }
 
+    [CanEditMultipleObjects]
     [CustomEditor(typeof(Tile))]
     public class TileAssetEditor : UnityEditor.Editor
     {
