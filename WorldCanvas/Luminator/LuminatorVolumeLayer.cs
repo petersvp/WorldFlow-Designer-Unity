@@ -1,7 +1,7 @@
 using UnityEngine;
-using WorldFlow.Core;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow.Canvas.Luminator
+namespace PiDev.WorldFlow.Canvas.Luminator
 {
     /// <summary>Luminator zone with resolution settings and optional nested volume relationships.</summary>
     public class LuminatorVolumeLayer : CanvasLayer

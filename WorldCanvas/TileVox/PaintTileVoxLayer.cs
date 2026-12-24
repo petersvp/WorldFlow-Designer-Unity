@@ -1,6 +1,6 @@
-using WorldFlow.Core;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow.TileVox
+namespace PiDev.WorldFlow.TileVox
 {
     /// <summary>Layer reserved for direct TileVox painting.</summary>
     public class PaintTileVoxLayer : CanvasLayer

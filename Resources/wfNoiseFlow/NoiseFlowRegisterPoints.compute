@@ -1,19 +1,51 @@
 #pragma kernel EvaluatePoints
+#pragma kernel EvaluateVector3Points
+#pragma kernel EvaluateMeshVertices
 #include "Packages/com.pidev.worldflow/Resources/wfNoiseFlow/NoiseFlowRegisterInterpreter.hlsl"
 
 #define NFL_REGISTER_POINT_THREADS 64u
 
 StructuredBuffer<float4> _InputPoints;
+StructuredBuffer<float3> _InputVector3Points;
+ByteAddressBuffer _MeshVertexStream;
 RWStructuredBuffer<float4> _PointResults;
 uint _PointCount;
 uint _CoordinateDimension;
 uint _ProgramIndex;
+uint _MeshVertexStrideBytes;
+uint _MeshPositionOffsetBytes;
+uint _MeshPositionDimension;
+float _PositionScale;
 
 [numthreads(NFL_REGISTER_POINT_THREADS, 1, 1)]
 void EvaluatePoints(uint3 id : SV_DispatchThreadID)
 {
     [branch] if (id.x >= _PointCount) return;
-    float3 position = _InputPoints[id.x].xyz;
+    float3 position = _InputPoints[id.x].xyz * _PositionScale;
+    _PointResults[id.x] = EvaluateRegisterProgram(_ProgramIndex, position,
+        _CoordinateDimension, id.x);
+}
+
+[numthreads(NFL_REGISTER_POINT_THREADS, 1, 1)]
+void EvaluateVector3Points(uint3 id : SV_DispatchThreadID)
+{
+    [branch] if (id.x >= _PointCount) return;
+    float3 position = _InputVector3Points[id.x] * _PositionScale;
+    _PointResults[id.x] = EvaluateRegisterProgram(_ProgramIndex, position,
+        _CoordinateDimension, id.x);
+}
+
+[numthreads(NFL_REGISTER_POINT_THREADS, 1, 1)]
+void EvaluateMeshVertices(uint3 id : SV_DispatchThreadID)
+{
+    [branch] if (id.x >= _PointCount) return;
+    uint address = id.x * _MeshVertexStrideBytes + _MeshPositionOffsetBytes;
+    float3 position = float3(0, 0, 0);
+    if (_MeshPositionDimension == 2u)
+        position.xy = asfloat(_MeshVertexStream.Load2(address));
+    else
+        position = asfloat(_MeshVertexStream.Load3(address));
+    position *= _PositionScale;
     _PointResults[id.x] = EvaluateRegisterProgram(_ProgramIndex, position,
         _CoordinateDimension, id.x);
 }

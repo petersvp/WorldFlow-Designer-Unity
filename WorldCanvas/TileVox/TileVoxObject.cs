@@ -1,9 +1,9 @@
-using UnityEngine;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow.TileVox
+namespace PiDev.WorldFlow.TileVox
 {
     /// <summary>Canvas object for TileVox maps and related block-meshed voxel data.</summary>
-    public class TileVoxObject : MonoBehaviour
+    public class TileVoxObject : CanvasObject
     {
     }
 }

@@ -1,15 +1,17 @@
 using UnityEditor;
 using UnityEditor.EditorTools;
 using UnityEditor.Overlays;
+using System.Collections.Generic;
 using UnityEngine;
-using WorldFlow.Core;
+using PiDev.WorldFlow.Core;
 using PiDev.WorldFlow;
 
-namespace WorldFlow.Editor
+namespace PiDev.WorldFlow.Editor
 {
+    [Icon("Packages/com.pidev.worldflow/Editor/UI/Icons/wfLogo.png")]
     [Overlay(typeof(SceneView), "WorldFlow", true,
-        defaultDockZone = DockZone.TopToolbar,
-        defaultDockPosition = DockPosition.Top,
+        defaultDockZone = DockZone.LeftColumn,
+        defaultDockPosition = DockPosition.Bottom,
         defaultDockIndex = 0,
         defaultDisplay = true,
         defaultHeight = 28,
@@ -19,7 +21,12 @@ namespace WorldFlow.Editor
     {
         private const float ToolbarHeight = 26f;
         private const float ToolbarIconWidth = 28f;
-        private const float PopupOffset = 36f;
+        private const float CoreFactorySpacerWidth = 4f;
+        private static readonly List<EditorWindow> openCreatePopups = new List<EditorWindow>();
+        private static Rect createPopupScreenAnchor;
+
+        internal static bool HasOpenCreatePopups => openCreatePopups.Count > 0;
+        internal static Rect CreatePopupScreenAnchor => createPopupScreenAnchor;
 
         private UnityEngine.UIElements.IMGUIContainer toolbarContent;
 
@@ -29,6 +36,7 @@ namespace WorldFlow.Editor
         {
             base.OnCreated();
             Selection.selectionChanged += OnSelectionChanged;
+            WorldFlowEditor.RefreshContext();
         }
 
         public override void OnWillBeDestroyed()
@@ -50,13 +58,17 @@ namespace WorldFlow.Editor
 
         private void OnSelectionChanged()
         {
+            WorldFlowEditor.RefreshContext();
             // Context text changes the measured IMGUI width, so remeasure the toolbar.
             if (toolbarContent == null) return;
             toolbarContent.MarkDirtyLayout();
             toolbarContent.MarkDirtyRepaint();
         }
 
-        public bool visible => ToolManager.activeToolType == typeof(WorldFlowTool) || HasSelectionContext();
+        public bool visible => IsAvailable;
+
+        internal static bool IsAvailable =>
+            ToolManager.activeToolType == typeof(WorldFlowTool) || HasSelectionContext();
 
         private static bool HasSelectionContext()
         {
@@ -80,41 +92,83 @@ namespace WorldFlow.Editor
             EditorGUILayout.BeginHorizontal();
             if (showFullCreate)
             {
-                CreateWFObjectsHzButtons(buttonStyle);
+                CreateWFObjectsHzButtons(buttonStyle, canvas);
             }
             else
             {
-                CreateWFObjectsSingleButton(buttonStyle);
-                DrawContextButtons(selected, canvas, canvasObject, layer, buttonStyle);
+                CreateWFObjectsSingleButton(buttonStyle, canvas);
+                DrawObjectLayerFactory(canvasObject, buttonStyle);
+                GUILayout.Space(CoreFactorySpacerWidth);
+                DrawCoreObjectsFactory(buttonStyle);
             }
             EditorGUILayout.EndHorizontal();
         }
 
-        private static void CreateWFObjectsHzButtons(GUIStyle buttonStyle)
+        private static void CreateWFObjectsHzButtons(GUIStyle buttonStyle, WorldFlowCanvas canvas)
         {
             GUIStyle labelStyle = new GUIStyle(EditorStyles.label) { alignment = TextAnchor.MiddleLeft, fixedHeight = ToolbarHeight };
             GUILayout.Label("Create:", labelStyle, GUILayout.ExpandWidth(false));
-            if (ToolbarButton("wfTerrain", "Terrain ▾", "Create terrain", buttonStyle))
-                ShowCreatePopup(CreatePopup.Page.Terrain);
-            if (ToolbarButton("wfFloorPlan", "Architectural ▾", "Create architectural objects", buttonStyle))
-                ShowCreatePopup(CreatePopup.Page.Architectural);
-            ToolbarButton("wfFCanvas", "Empty Canvas", "Create an empty canvas", buttonStyle);
+            CanvasObjectCreationMenu.GroupDefinition terrain = CanvasObjectCreationMenu.GetGroup(CanvasObjectCreationMenu.GroupId.Terrain);
+            if (ToolbarButton(terrain.icon, terrain.title + " ▾", terrain.subtitle, buttonStyle))
+                ShowCreatePopup(CreatePopup.Page.Terrain, canvas);
+            CanvasObjectCreationMenu.GroupDefinition architectural = CanvasObjectCreationMenu.GetGroup(CanvasObjectCreationMenu.GroupId.Architectural);
+            if (ToolbarButton(architectural.icon, architectural.title + " ▾", architectural.subtitle, buttonStyle))
+                ShowCreatePopup(CreatePopup.Page.Architectural, canvas);
+            CanvasObjectCreationMenu.EntryDefinition emptyCanvas = CanvasObjectCreationMenu.EmptyCanvas;
+            if (ToolbarButton(emptyCanvas.icon, emptyCanvas.title, emptyCanvas.subtitle, buttonStyle))
+                emptyCanvas.Execute(canvas, true);
         }
 
-        private static void CreateWFObjectsSingleButton(GUIStyle buttonStyle)
+        private static void CreateWFObjectsSingleButton(GUIStyle buttonStyle, WorldFlowCanvas canvas)
         {
             if (ToolbarButton("wfLogo", "▾", "Create WorldFlow objects", buttonStyle, ContentType.IconAndText))
-                ShowCreatePopup(CreatePopup.Page.Root);
+                ShowCreatePopup(CreatePopup.Page.Root, canvas);
         }
 
-        // Temporary buttons expose the resolved selection context while the Designer is developed.
-        private static void DrawContextButtons(GameObject selected, WorldFlowCanvas canvas,
-            CanvasObject canvasObject, CanvasLayer layer, GUIStyle buttonStyle)
+        private static void DrawObjectLayerFactory(CanvasObject canvasObject, GUIStyle buttonStyle)
         {
-            ToolbarButton(null, "Selection: " + (selected != null ? selected.name : "None"), "", buttonStyle);
-            ToolbarButton(null, "Canvas: " + (canvas != null ? canvas.name : "None"), "", buttonStyle);
-            ToolbarButton(null, "Object: " + (canvasObject != null ? canvasObject.name : "None"), "", buttonStyle);
-            ToolbarButton(null, "Layer: " + (layer != null ? layer.name : "None"), "", buttonStyle);
+            if (canvasObject == null || !ToolbarButton("wfLayers", "▾", "Create a layer on this object", buttonStyle,
+                    ContentType.IconAndText))
+                return;
+
+            Rect anchor = GUILayoutUtility.GetLastRect();
+            anchor.y += CanvasObjectCreationMenu.PopupOffset;
+            Rect screenAnchor = GUIUtility.GUIToScreenRect(anchor);
+            CanvasObjectCreationMenu.LayerDefinition[] layerOptions = CanvasObjectCreationMenu.GetLayerOptions(canvasObject);
+            EditorApplication.delayCall += () =>
+            {
+                if (canvasObject == null) return;
+                CloseCreatePopups();
+                CanvasObjectCreationMenu.LayerChoiceWindow.OpenAtAnchor(canvasObject, layerOptions, screenAnchor);
+            };
+        }
+
+        private static void DrawCoreObjectsFactory(GUIStyle buttonStyle)
+        {
+            DrawCoreObjectToggle("fpSpline", "Create Spline", WorldFlowEditorContext.CoreObjectTool.Spline, buttonStyle);
+            DrawCoreObjectToggle("wfHull", "Create Volume", WorldFlowEditorContext.CoreObjectTool.Volume, buttonStyle);
+            DrawCoreObjectToggle("wfSurface", "Create Shape", WorldFlowEditorContext.CoreObjectTool.Shape, buttonStyle);
+        }
+
+        private static void DrawCoreObjectToggle(string icon, string tooltip,
+            WorldFlowEditorContext.CoreObjectTool tool, GUIStyle style)
+        {
+            WorldFlowEditorContext context = WorldFlowEditor.context;
+            bool isActive = context != null &&
+                ToolManager.activeContextType == typeof(WorldFlowToolContext) &&
+                context.ActiveCoreObjectTool == tool;
+            GUIContent content = WorldFlowIcons.Get(icon, "", tooltip, ContentType.Icon);
+            float width = content.image != null
+                ? ToolbarIconWidth
+                : style.CalcSize(new GUIContent(" ")).x + ToolbarIconWidth;
+            bool nextActive = GUILayout.Toggle(isActive, content, style,
+                GUILayout.Width(width), GUILayout.Height(ToolbarHeight));
+            if (nextActive != isActive)
+            {
+                WorldFlowEditor.SetActiveCoreObjectTool(nextActive
+                    ? tool
+                    : WorldFlowEditorContext.CoreObjectTool.None);
+            }
         }
 
         private static bool ToolbarButton(string icon, string label, string tooltip, GUIStyle style, ContentType contentType = ContentType.IconAndText)
@@ -127,17 +181,30 @@ namespace WorldFlow.Editor
             return GUILayout.Button(content, style, GUILayout.Width(width), GUILayout.Height(ToolbarHeight));
         }
 
-        private static void ShowCreatePopup(CreatePopup.Page page)
+        private static void ShowCreatePopup(CreatePopup.Page page, WorldFlowCanvas canvas)
         {
             Rect anchor = GUILayoutUtility.GetLastRect();
-            anchor.y += PopupOffset;
-            PopupWindow.Show(anchor, page == CreatePopup.Page.Root ? new RootCreatePopup() : new CreatePopup(page));
+            anchor.y += CanvasObjectCreationMenu.PopupOffset;
+            createPopupScreenAnchor = GUIUtility.GUIToScreenRect(anchor);
+            PopupWindow.Show(anchor, page == CreatePopup.Page.Root
+                ? new RootCreatePopup(canvas) : new CreatePopup(page, canvas));
+        }
+
+        internal static void CloseCreatePopups()
+        {
+            while (openCreatePopups.Count > 0)
+            {
+                int lastIndex = openCreatePopups.Count - 1;
+                EditorWindow popup = openCreatePopups[lastIndex];
+                openCreatePopups.RemoveAt(lastIndex);
+                if (popup != null) popup.Close();
+            }
         }
 
         private class RootCreatePopup : CreatePopup
         {
             // Unity toggles an existing popup off when its content type matches the new one.
-            public RootCreatePopup() : base(Page.Root) { }
+            public RootCreatePopup(WorldFlowCanvas canvas) : base(Page.Root, canvas) { }
         }
 
         private class CreatePopup : PopupWindowContent
@@ -145,72 +212,108 @@ namespace WorldFlow.Editor
             public enum Page { Root, Terrain, Architectural }
 
             private const float PopupWidth = 360f;
-            private const float RowHeight = 52f;
-            private const float HeadingHeight = 20f;
-            private const float IconSize = 32f;
-            private const float IconLeft = 8f;
-            private const float IconTop = 10f;
-            private const float TextLeft = 48f;
-            private const float TextRight = 8f;
-            private const float TitleTop = 6f;
-            private const float SubtitleTop = 27f;
-            private const float SubtitleHeight = 18f;
+            // The root menu only has short rows, so its popup is narrower than the submenus.
+            private const float RootPopupWidth = 300f;
 
             private readonly Page page;
+            private readonly WorldFlowCanvas canvas;
 
-            public CreatePopup(Page page)
+            private float Width => page == Page.Root ? RootPopupWidth : PopupWidth;
+
+            public CreatePopup(Page page, WorldFlowCanvas canvas)
             {
                 this.page = page;
+                this.canvas = canvas;
+            }
+
+            public override void OnOpen()
+            {
+                if (editorWindow != null && !openCreatePopups.Contains(editorWindow))
+                    openCreatePopups.Add(editorWindow);
+            }
+
+            public override void OnClose()
+            {
+                if (editorWindow != null) openCreatePopups.Remove(editorWindow);
             }
 
             public override Vector2 GetWindowSize()
             {
-                int rows = page == Page.Root ? 3 : page == Page.Terrain ? 5 : 8;
-                int headings = page == Page.Root ? 0 : page == Page.Terrain ? 2 : 4;
-                return new Vector2(PopupWidth, rows * RowHeight + headings * HeadingHeight);
+                int rows = 0;
+                int headings = 0;
+                if (page == Page.Root)
+                {
+                    rows = CanvasObjectCreationMenu.Groups.Length;
+                }
+                else
+                {
+                    CanvasObjectCreationMenu.GroupDefinition group = GetGroup();
+                    rows = group.leadingEntries.Length;
+                    headings = group.sections.Length;
+                    for (int sectionIndex = 0; sectionIndex < group.sections.Length; sectionIndex++)
+                        rows += group.sections[sectionIndex].entries.Length;
+                }
+
+                return new Vector2(Width, rows * CanvasObjectCreationMenu.RowHeight +
+                    headings * CanvasObjectCreationMenu.HeadingHeight);
             }
 
             public override void OnGUI(Rect rect)
             {
                 if (page == Page.Root)
                 {
-                    if (Item("wfTerrain", "Terrain", "Create heightfield or volumetric terrain")) ShowSubmenu(Page.Terrain);
-                    if (Item("wfFloorPlan", "Architectural", "Create tilemaps, CSG and buildings")) ShowSubmenu(Page.Architectural);
-                    if (Item("wfFCanvas", "Empty Canvas", "Create an empty WorldFlow canvas")) editorWindow.Close();
-                }
-                else if (page == Page.Terrain)
-                {
-                    Heading("Heightfield terrains");
-                    Entry("wfTerrain", "Unity Terrain Effector", "Allows altering Unity terrain data");
-                    Entry("wfTerrain", "WorldFlow Terrain", "Optimized rendering, tessellation and displacement");
-                    Heading("Volumetric terrains");
-                    Entry("wfTerrain", "Density Field Volume", "Caves, cliffs and overhangs");
-                    Entry("wfTerrain", "Dual Contouring", "Caves, cliffs, overhangs and hard features");
-                    Entry("wfTileMap", "Tilemap terrain", "Build terrain from 3D tile assets");
+                    CanvasObjectCreationMenu.GroupDefinition[] groups = CanvasObjectCreationMenu.Groups;
+                    for (int i = 0; i < groups.Length; i++)
+                    {
+                        CanvasObjectCreationMenu.GroupDefinition group = groups[i];
+                        Page targetPage = group.id == CanvasObjectCreationMenu.GroupId.Terrain
+                            ? Page.Terrain
+                            : Page.Architectural;
+                        if (CanvasObjectCreationMenu.DrawAction(group.icon, group.title, group.subtitle,
+                            () => ShowSubmenu(targetPage)))
+                            return;
+                    }
+
                 }
                 else
                 {
-                    Heading("TileVox");
-                    Entry("wfTileMap", "New Voxel Tilemap Object", "Create a voxel tilemap");
-                    Entry("wfTileMap", "Existing Tilemap Asset", "Place an existing tilemap asset");
-                    Entry("wfFTile", "Define TileVox shapes", "Create and edit TileVox shapes");
-                    Heading("Constructive Solids");
-                    Entry("wfShape", "New CSG Volume", "Build geometry with additive and subtractive operations");
-                    Entry("wfShape", "Place CSG Asset", "Place an existing CSG asset");
-                    Entry("wfShape", "Import CSG Data", "Import constructive solids data");
-                    Heading("FloorPlan Buildings");
-                    Entry("wfFloorPlan", "FloorPlan Building", "Create a FloorPlan building");
-                    Heading("Helpers");
-                    Entry("wfQuad", "Reference Plane", "Place a reference plane");
+                    CanvasObjectCreationMenu.GroupDefinition group = GetGroup();
+                    for (int entryIndex = 0; entryIndex < group.leadingEntries.Length; entryIndex++)
+                    {
+                        if (!CanvasObjectCreationMenu.DrawEntry(group.leadingEntries[entryIndex], canvas, true)) continue;
+                        CloseCreatePopups();
+                        return;
+                    }
+
+                    for (int sectionIndex = 0; sectionIndex < group.sections.Length; sectionIndex++)
+                    {
+                        CanvasObjectCreationMenu.SectionDefinition section = group.sections[sectionIndex];
+                        Heading(section.title);
+                        for (int entryIndex = 0; entryIndex < section.entries.Length; entryIndex++)
+                        {
+                            if (!CanvasObjectCreationMenu.DrawEntry(section.entries[entryIndex], canvas, true)) continue;
+                            CloseCreatePopups();
+                            return;
+                        }
+                    }
                 }
+            }
+
+            private CanvasObjectCreationMenu.GroupDefinition GetGroup()
+            {
+                CanvasObjectCreationMenu.GroupId groupId = page == Page.Terrain
+                    ? CanvasObjectCreationMenu.GroupId.Terrain
+                    : CanvasObjectCreationMenu.GroupId.Architectural;
+                return CanvasObjectCreationMenu.GetGroup(groupId);
             }
 
             private void ShowSubmenu(Page page)
             {
                 Rect row = GUILayoutUtility.GetLastRect();
                 Rect anchor = new Rect(row.xMax, row.y, 0f, 0f);
-                anchor.x += PopupWidth;
-                PopupWindow.Show(anchor, new CreatePopup(page));
+                // Offset by the parent popup's width, not the submenu's.
+                anchor.x += Width;
+                PopupWindow.Show(anchor, new CreatePopup(page, canvas));
             }
 
             private static void Heading(string text)
@@ -221,24 +324,7 @@ namespace WorldFlow.Editor
                     margin = new RectOffset(),
                     padding = new RectOffset(8, 0, 0, 0)
                 };
-                GUILayout.Label(text, style, GUILayout.Height(HeadingHeight));
-            }
-
-            private void Entry(string icon, string title, string subtitle)
-            {
-                if (Item(icon, title, subtitle)) editorWindow.Close();
-            }
-
-            private static bool Item(string icon, string title, string subtitle)
-            {
-                Rect row = GUILayoutUtility.GetRect(0f, RowHeight, GUILayout.ExpandWidth(true));
-                GUIStyle rowStyle = new GUIStyle(EditorStyles.toolbarButton) { fixedHeight = 0f, stretchHeight = true };
-                bool clicked = GUI.Button(row, GUIContent.none, rowStyle);
-                GUIContent iconContent = WorldFlowIcons.Get(icon, title, subtitle, ContentType.Icon);
-                GUI.Label(new Rect(row.x + IconLeft, row.y + IconTop, IconSize, IconSize), iconContent);
-                GUI.Label(new Rect(row.x + TextLeft, row.y + TitleTop, row.width - TextLeft - TextRight, HeadingHeight), title, EditorStyles.boldLabel);
-                GUI.Label(new Rect(row.x + TextLeft, row.y + SubtitleTop, row.width - TextLeft - TextRight, SubtitleHeight), subtitle, EditorStyles.miniLabel);
-                return clicked;
+                GUILayout.Label(text, style, GUILayout.Height(CanvasObjectCreationMenu.HeadingHeight));
             }
         }
     }

@@ -1,7 +1,7 @@
 using System.Collections.Generic;
-using WorldFlow;
+using PiDev.WorldFlow;
 
-namespace TileVox.Meshing
+namespace PiDev.TileVox.Meshing
 {
     /// <summary>Block faces and classified boundaries for downstream mesh creation.</summary>
     public class StructureMesherResult3D

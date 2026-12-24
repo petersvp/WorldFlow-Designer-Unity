@@ -1,8 +1,8 @@
 using UnityEngine;
 using System.Collections.Generic;
-using WorldFlow;
+using PiDev.WorldFlow;
 
-namespace TileVox.Meshing
+namespace PiDev.TileVox.Meshing
 {
     /// <summary>How a voxel attribute partitions the terrain surface.</summary>
     public enum TerrainBoundaryMode

@@ -1,7 +1,7 @@
 using System;
 using UnityEngine;
 
-namespace WorldFlow.Core
+namespace PiDev.WorldFlow.Core
 {
     /// <summary>Axis-aligned floating-point bounds in a Canvas-local coordinate space.</summary>
     /// <remarks>Extents are half-sizes along each axis.</remarks>

@@ -1,9 +1,9 @@
-using WorldFlow.Core;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow.Terrain
+namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>Stores direct edits to Hermite terrain data.</summary>
-    public class PaintHermiteLayer : CanvasLayer
+    public class PaintHermiteLayer : HermiteLayerBase
     {
     }
 }

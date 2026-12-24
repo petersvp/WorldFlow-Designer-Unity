@@ -1,8 +1,8 @@
 using System.Collections.Generic;
-using WorldFlow;
+using PiDev.WorldFlow;
 using UnityEngine.Splines;
 
-namespace WorldFlow.Core
+namespace PiDev.WorldFlow.Core
 {
     /// <summary>Polygon metadata grouped under a consumer-defined tag.</summary>
     public class TaggedPolygons

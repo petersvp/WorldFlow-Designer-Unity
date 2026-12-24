@@ -5,9 +5,9 @@ using UnityEditor.Splines;
 using UnityEngine;
 using UnityEngine.Splines;
 using UnityEngine.Splines.ExtrusionShapes;
-using WorldFlow;
+using PiDev.WorldFlow;
 
-namespace WorldFlow.Editor
+namespace PiDev.WorldFlow.Editor
 {
     [InitializeOnLoad]
     [CustomEditor(typeof(SplineExtruder))]

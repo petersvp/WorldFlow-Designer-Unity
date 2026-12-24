@@ -5,7 +5,7 @@ using UnityEngine.Rendering;
 using UnityEngine.Splines;
 using UnityEngine.Splines.ExtrusionShapes;
 
-namespace WorldFlow
+namespace PiDev.WorldFlow
 {
     /// <summary>Extrudes a shape along a copy of the source spline displaced along its up vectors.</summary>
     [ExecuteAlways]

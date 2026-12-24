@@ -1,8 +1,8 @@
-using TileVox;
+using PiDev.TileVox;
 using UnityEditor;
 using UnityEngine;
 
-namespace WorldFlow.Editor.TileVox
+namespace PiDev.WorldFlow.Editor.TileVox
 {
     [CustomEditor(typeof(TileMapAsset))]
     public class TileMapAssetEditor : UnityEditor.Editor

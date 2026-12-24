@@ -2,7 +2,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering.Universal;
 
-namespace TileVox
+namespace PiDev.TileVox
 {
     /// <summary>Bounds and tile definitions used by a TileVox tile map.</summary>
     [CreateAssetMenu(menuName = "WorldFlow/3D TileMap", order = 0)]

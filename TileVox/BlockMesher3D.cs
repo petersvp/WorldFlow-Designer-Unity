@@ -1,11 +1,11 @@
 using PiDev.VoxelCore;
 using System;
 using System.Collections.Generic;
-using TileVox;
+using PiDev.TileVox;
 using UnityEngine;
-using WorldFlow;
+using PiDev.WorldFlow;
 
-namespace TileVox.Meshing
+namespace PiDev.TileVox.Meshing
 {
     /// <summary>Selects unit quads or merged coplanar quads.</summary>
     public enum BlockMeshingMode

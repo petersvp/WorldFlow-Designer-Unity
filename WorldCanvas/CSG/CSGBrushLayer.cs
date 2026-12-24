@@ -1,6 +1,6 @@
-using WorldFlow.Core;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow.Canvas.CSG
+namespace PiDev.WorldFlow.Canvas.CSG
 {
     /// <summary>Layer for convex brush-based world building.</summary>
     public class CSGBrushLayer : CanvasLayer

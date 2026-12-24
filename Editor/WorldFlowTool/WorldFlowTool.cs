@@ -3,7 +3,7 @@ using UnityEditor;
 using UnityEditor.EditorTools;
 using UnityEngine;
 
-namespace WorldFlow.Editor
+namespace PiDev.WorldFlow.Editor
 {
     [EditorTool("WorldFlow", toolPriority = 8009)]
     public sealed class WorldFlowTool : EditorTool
@@ -12,12 +12,12 @@ namespace WorldFlow.Editor
 
         public override void OnActivated()
         {
-            Debug.Log("Tool Activated");
+            //Debug.Log("Tool Activated");
         }
 
         public override void OnWillBeDeactivated()
         {
-            Debug.Log("Tool Will Be Deactivated");
+            //Debug.Log("Tool Will Be Deactivated");
         }
 
         public override void OnToolGUI(EditorWindow window)

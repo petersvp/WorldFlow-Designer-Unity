@@ -7,10 +7,10 @@ using PiDev.NodeGraph;
 using PiDev.NodeGraph.Editor;
 using PiDev.NodeGraph.Editor.Views;
 using PiDev.NodeGraph.Views;
-using WorldFlow.Noise;
-using WorldFlow.Noise.Graph;
+using PiDev.WorldFlow.Noise;
+using PiDev.WorldFlow.Noise.Graph;
 
-namespace WorldFlow.Noise.Graph.Editor
+namespace PiDev.WorldFlow.Noise.Graph.Editor
 {
     public class NFLGraphWindow : SerializableGraphWindow
     {

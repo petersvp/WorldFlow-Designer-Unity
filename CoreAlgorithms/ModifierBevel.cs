@@ -3,10 +3,10 @@
 
 using System;
 using System.Collections.Generic;
-using TileVox.Meshing;
+using PiDev.TileVox.Meshing;
 using UnityEngine;
 
-namespace WorldFlow
+namespace PiDev.WorldFlow
 {
     /// <summary>Bevels selected voxel mesh edges while keeping the original edge groups available to later modifiers.</summary>
     /// <remarks>

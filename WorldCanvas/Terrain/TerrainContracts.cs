@@ -1,4 +1,4 @@
-namespace WorldFlow.Terrain
+namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>Marks an object that can provide density-field data.</summary>
     public interface IDensityFieldSource

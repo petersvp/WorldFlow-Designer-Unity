@@ -2,9 +2,9 @@ using System;
 using System.Collections.Generic;
 using PiDev.NodeGraph;
 using UnityEngine;
-using WorldFlow.Noise;
+using PiDev.WorldFlow.Noise;
 
-namespace WorldFlow.Noise.Graph
+namespace PiDev.WorldFlow.Noise.Graph
 {
     [Serializable]
     public class NFLGraphVariable

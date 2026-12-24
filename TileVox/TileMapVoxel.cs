@@ -2,7 +2,7 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-namespace TileVox
+namespace PiDev.TileVox
 {
     // Legacy VolumeBuilder user-facing feature
     [StructLayout(LayoutKind.Sequential, Pack = 1)]

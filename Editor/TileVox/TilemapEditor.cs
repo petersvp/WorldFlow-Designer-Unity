@@ -6,12 +6,12 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
 using Object = UnityEngine.Object;
-using TileVox;
-using WorldFlow;
+using PiDev.TileVox;
 using PiDev.WorldFlow;
-using WfToolbar = WorldFlow.Editor.UI.WfToolbar;
+using PiDev.WorldFlow;
+using WfToolbar = PiDev.WorldFlow.Editor.UI.WfToolbar;
 
-namespace WorldFlow.Editor.TileVox
+namespace PiDev.WorldFlow.Editor.TileVox
 {
     public class TilemapEditor : EditorWindow
     {
@@ -44,7 +44,7 @@ namespace WorldFlow.Editor.TileVox
         private const float TileTransformToolbarHeight = 22f;
         private const float BoundaryThreshold = 0.00001f;
 
-        private const string TileReorderDragKey = "WorldFlow.TileVox.TilemapEditor.Reorder";
+        private const string TileReorderDragKey = "PiDev.WorldFlow.TileVox.TilemapEditor.Reorder";
 
         private TileMapAsset tileMap;
         private Tile selectedTile;
@@ -108,11 +108,7 @@ namespace WorldFlow.Editor.TileVox
         [MenuItem("Window/WorldFlow/TileMap Editor")]
         private static void OpenSelectedMap()
         {
-            TilemapEditor window = GetWindow<TilemapEditor>(typeof(SceneView));
-            window.titleContent = WorldFlowIcons.Get("wfTileMap", "3D Tilemap", "Tile map editor",
-                ContentType.IconAndText);
-            window.SetMap(Selection.activeObject as TileMapAsset);
-            window.Show();
+            OpenMap(Selection.activeObject as TileMapAsset);
         }
 
         [OnOpenAsset(1)]
@@ -120,12 +116,28 @@ namespace WorldFlow.Editor.TileVox
         {
             TileMapAsset map = EditorUtility.InstanceIDToObject(instanceId) as TileMapAsset;
             if (map == null) return false;
+            OpenMap(map);
+            return true;
+        }
+
+        internal static void CreateNewMapAssetAndOpen()
+        {
+            string path = EditorUtility.SaveFilePanelInProject(
+                "Create 3D TileMap", "TileMap", "asset", "Choose where to save the new TileMap asset.");
+            if (string.IsNullOrEmpty(path)) return;
+
+            TileMapAsset map = ScriptableObject.CreateInstance<TileMapAsset>();
+            AssetDatabase.CreateAsset(map, path);
+            OpenMap(map);
+        }
+
+        internal static void OpenMap(TileMapAsset map)
+        {
             TilemapEditor window = GetWindow<TilemapEditor>(typeof(SceneView));
             window.titleContent = WorldFlowIcons.Get("wfTileMap", "3D Tilemap", "Tile map editor",
                 ContentType.IconAndText);
             window.SetMap(map);
             window.Show();
-            return true;
         }
 
         private void OnEnable()
@@ -2832,7 +2844,7 @@ internal class TileMapAssetSaveProcessor : AssetModificationProcessor
         foreach (string path in paths)
         {
             TileMapAsset map = AssetDatabase.LoadAssetAtPath<TileMapAsset>(path);
-            WorldFlow.Editor.TileVox.TilemapEditor.RemoveNullTileEntries(map);
+            PiDev.WorldFlow.Editor.TileVox.TilemapEditor.RemoveNullTileEntries(map);
         }
         return paths;
     }

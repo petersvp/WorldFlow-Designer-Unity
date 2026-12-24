@@ -3,10 +3,10 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
-using WorldFlow;
+using PiDev.WorldFlow;
 #endif
 
-namespace TileVox
+namespace PiDev.TileVox
 {
     // used by all meshers
     public interface IVoxelColorProvider 
@@ -75,7 +75,7 @@ namespace TileVox
 
 }
 
-namespace TileVox.Meshing
+namespace PiDev.TileVox.Meshing
 {
     public class MesherEdgeSet
     {

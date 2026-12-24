@@ -1,4 +1,4 @@
-namespace WorldFlow.FloorPlan
+namespace PiDev.WorldFlow.FloorPlan
 {
     /// <summary>Reference-only drawing imported for display and snapping.</summary>
     public class DwgReferenceDrawing

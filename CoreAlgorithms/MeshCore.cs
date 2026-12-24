@@ -4,7 +4,7 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using PiDev.VoxelCore;
 
-namespace WorldFlow
+namespace PiDev.WorldFlow
 {
     /// <summary>Face geometry whose vertices retain their concrete data type.</summary>
     public interface IFace<TVertex> where TVertex : IVertex

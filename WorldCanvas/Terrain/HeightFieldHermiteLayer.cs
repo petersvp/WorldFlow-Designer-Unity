@@ -1,9 +1,9 @@
-using WorldFlow.Core;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow.Terrain
+namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>Generates Hermite terrain data from heightfield input.</summary>
-    public class HeightFieldHermiteLayer : CanvasLayer
+    public class HeightFieldHermiteLayer : HermiteLayerBase
     {
     }
 }

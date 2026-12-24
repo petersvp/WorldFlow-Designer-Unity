@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using Unity.Collections;
 using UnityEngine;
+using UnityEngine.Rendering;
 using PiDev.NodeGraph;
 using PiDev.NodeGraph.Views;
-using WorldFlow.Noise.Graph;
+using PiDev.WorldFlow.Noise.Graph;
 
-namespace WorldFlow.Noise
+namespace PiDev.WorldFlow.Noise
 {
     public enum NFLRegisterOpcode
     {
@@ -632,6 +634,8 @@ namespace WorldFlow.Noise
     public class NFLGraphRegisterGpuProgram : IDisposable
     {
         private const int Vector4Stride = sizeof(float) * 4;
+        private const int Vector3Stride = sizeof(float) * 3;
+        private const int PointThreadsPerGroup = 64;
         private readonly ComputeBuffer instructions;
         private readonly ComputeBuffer parameters;
         private readonly ComputeBuffer operands;
@@ -683,22 +687,138 @@ namespace WorldFlow.Noise
         public void DispatchPoints(ComputeShader shader, ComputeBuffer inputPoints,
             ComputeBuffer outputValues, int outputProgram, int pointCount, int dimension)
         {
+            DispatchPoints(shader, inputPoints, outputValues, outputProgram, pointCount, dimension, 1f);
+        }
+
+        public void DispatchPoints(ComputeShader shader, ComputeBuffer inputPoints,
+            ComputeBuffer outputValues, int outputProgram, int pointCount, int dimension, float positionScale)
+        {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             if (inputPoints == null) throw new ArgumentNullException(nameof(inputPoints));
             if (outputValues == null) throw new ArgumentNullException(nameof(outputValues));
             if (pointCount <= 0) return;
-            if (outputProgram < 0 || outputProgram >= ProgramCount)
-                throw new ArgumentOutOfRangeException(nameof(outputProgram));
-            if (dimension != 2 && dimension != 3)
-                throw new ArgumentOutOfRangeException(nameof(dimension));
+            ValidatePointDispatch(outputProgram, dimension);
             int kernel = shader.FindKernel("EvaluatePoints");
             Bind(shader, kernel, pointCount);
             shader.SetBuffer(kernel, "_InputPoints", inputPoints);
             shader.SetBuffer(kernel, "_PointResults", outputValues);
+            SetPointDispatch(shader, kernel, outputProgram, pointCount, dimension, positionScale);
+        }
+
+        public void DispatchPoints(ComputeShader shader, Vector3[] inputPoints,
+            ComputeBuffer outputValues, int outputProgram, int dimension, float positionScale = 1f)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            if (inputPoints == null) throw new ArgumentNullException(nameof(inputPoints));
+            DispatchVector3Array(shader, inputPoints, inputPoints.Length, outputValues, outputProgram, dimension, positionScale);
+        }
+
+        public void DispatchPoints(ComputeShader shader, NativeArray<Vector3> inputPoints,
+            ComputeBuffer outputValues, int outputProgram, int dimension, float positionScale = 1f)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            if (!inputPoints.IsCreated) throw new ArgumentException("The input point array is not created.", nameof(inputPoints));
+            if (outputValues == null) throw new ArgumentNullException(nameof(outputValues));
+            int pointCount = inputPoints.Length;
+            if (pointCount <= 0) return;
+            ValidatePointDispatch(outputProgram, dimension);
+            var pointBuffer = new ComputeBuffer(pointCount, Vector3Stride, ComputeBufferType.Structured);
+            try
+            {
+                pointBuffer.SetData(inputPoints);
+                DispatchVector3Buffer(shader, pointBuffer, pointCount, outputValues,
+                    outputProgram, dimension, positionScale);
+            }
+            finally
+            {
+                pointBuffer.Dispose();
+            }
+        }
+
+        public void DispatchMeshVertices(ComputeShader shader, Mesh mesh, int vertexStream,
+            ComputeBuffer outputValues, int outputProgram, int dimension, float positionScale = 1f)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            if (mesh == null) throw new ArgumentNullException(nameof(mesh));
+            if (outputValues == null) throw new ArgumentNullException(nameof(outputValues));
+            int pointCount = mesh.vertexCount;
+            if (pointCount <= 0) return;
+            ValidatePointDispatch(outputProgram, dimension);
+
+            int positionStream = mesh.GetVertexAttributeStream(VertexAttribute.Position);
+            if (positionStream != vertexStream)
+                throw new ArgumentException("The selected stream does not contain the mesh position attribute.", nameof(vertexStream));
+            if (mesh.GetVertexAttributeFormat(VertexAttribute.Position) != VertexAttributeFormat.Float32)
+                throw new NotSupportedException("Mesh stream evaluation currently requires Float32 positions.");
+            int positionDimension = mesh.GetVertexAttributeDimension(VertexAttribute.Position);
+            if (positionDimension < 2 || positionDimension > 3)
+                throw new NotSupportedException("Mesh stream evaluation supports Vector2 or Vector3 positions.");
+
+            mesh.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
+            GraphicsBuffer vertexBuffer = mesh.GetVertexBuffer(vertexStream);
+            try
+            {
+                int kernel = shader.FindKernel("EvaluateMeshVertices");
+                Bind(shader, kernel, pointCount);
+                shader.SetBuffer(kernel, "_MeshVertexStream", vertexBuffer);
+                shader.SetBuffer(kernel, "_PointResults", outputValues);
+                shader.SetInt("_MeshVertexStrideBytes", mesh.GetVertexBufferStride(vertexStream));
+                shader.SetInt("_MeshPositionOffsetBytes", mesh.GetVertexAttributeOffset(VertexAttribute.Position));
+                shader.SetInt("_MeshPositionDimension", positionDimension);
+                SetPointDispatch(shader, kernel, outputProgram, pointCount, dimension, positionScale);
+            }
+            finally
+            {
+                vertexBuffer.Dispose();
+            }
+        }
+
+        private void DispatchVector3Array(ComputeShader shader, Vector3[] inputPoints, int pointCount,
+            ComputeBuffer outputValues, int outputProgram, int dimension, float positionScale)
+        {
+            if (outputValues == null) throw new ArgumentNullException(nameof(outputValues));
+            if (pointCount <= 0) return;
+            ValidatePointDispatch(outputProgram, dimension);
+
+            var pointBuffer = new ComputeBuffer(pointCount, Vector3Stride, ComputeBufferType.Structured);
+            try
+            {
+                pointBuffer.SetData(inputPoints);
+                DispatchVector3Buffer(shader, pointBuffer, pointCount, outputValues,
+                    outputProgram, dimension, positionScale);
+            }
+            finally
+            {
+                pointBuffer.Dispose();
+            }
+        }
+
+        private void DispatchVector3Buffer(ComputeShader shader, ComputeBuffer inputPoints,
+            int pointCount, ComputeBuffer outputValues, int outputProgram, int dimension, float positionScale)
+        {
+            int kernel = shader.FindKernel("EvaluateVector3Points");
+            Bind(shader, kernel, pointCount);
+            shader.SetBuffer(kernel, "_InputVector3Points", inputPoints);
+            shader.SetBuffer(kernel, "_PointResults", outputValues);
+            SetPointDispatch(shader, kernel, outputProgram, pointCount, dimension, positionScale);
+        }
+
+        private void ValidatePointDispatch(int outputProgram, int dimension)
+        {
+            if (outputProgram < 0 || outputProgram >= ProgramCount)
+                throw new ArgumentOutOfRangeException(nameof(outputProgram));
+            if (dimension != 2 && dimension != 3)
+                throw new ArgumentOutOfRangeException(nameof(dimension));
+        }
+
+        private static void SetPointDispatch(ComputeShader shader, int kernel, int outputProgram,
+            int pointCount, int dimension, float positionScale)
+        {
             shader.SetInt("_ProgramIndex", outputProgram);
             shader.SetInt("_PointCount", pointCount);
             shader.SetInt("_CoordinateDimension", dimension);
-            shader.Dispatch(kernel, (pointCount + 63) / 64, 1, 1);
+            shader.SetFloat("_PositionScale", positionScale);
+            shader.Dispatch(kernel, (pointCount + PointThreadsPerGroup - 1) / PointThreadsPerGroup, 1, 1);
         }
 
         public void Dispose()

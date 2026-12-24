@@ -1,7 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-namespace TileVox
+namespace PiDev.TileVox
 {
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct HermiteVoxel

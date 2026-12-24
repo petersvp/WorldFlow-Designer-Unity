@@ -1,9 +1,9 @@
-using WorldFlow.Core;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow.Terrain
+namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>Generates Hermite terrain data from a noise graph.</summary>
-    public class NoiseGraphHermiteLayer : CanvasLayer
+    public class NoiseGraphHermiteLayer : HermiteLayerBase
     {
     }
 }

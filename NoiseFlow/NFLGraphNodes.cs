@@ -1,9 +1,9 @@
 using System;
 using PiDev.NodeGraph;
 using UnityEngine;
-using WorldFlow.Noise.Graph;
+using PiDev.WorldFlow.Noise.Graph;
 
-namespace WorldFlow.Noise
+namespace PiDev.WorldFlow.Noise
 {
     public enum NFLNoiseInterpolation
     {

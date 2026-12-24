@@ -1,43 +1,77 @@
 using UnityEngine;
 using UnityEditor;
+using UnityEditor.EditorTools;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow.Editor
+namespace PiDev.WorldFlow.Editor
 {
-    namespace WorldFlow.Editor
+    public static class WorldFlowEditor
     {
-        public static class WorldFlowEditor
+        public static bool active;
+
+        // This needs to be state based 
+        // - Canvas 
+        //  - Object
+        //   - Layer
+        //    - Element 
+
+        public static WorldFlowEditorContext context;
+
+        public static void Activate()
         {
-            public static bool active;
+            active = true;
+        }
 
-            // This needs to be state based 
-            // - Canvas 
-            //  - Object
-            //   - Layer
-            //    - Element 
+        public static void Deactivate()
+        {
+            active = false;
+        }
 
-            public static WorldFlowEditorContext context;
+        public static void RefreshContext()
+        {
+            if (context == null)
+                context = new WorldFlowEditorContext();
 
-            public static void Activate()
-            {
-                active = true;
-            }
+            GameObject selected = Selection.activeGameObject;
+            context.SelectedObject = selected;
+            context.SelectedComponent = null;
+            context.Canvas = null;
+            context.Object = null;
+            context.Layer = null;
+            if (selected == null) return;
 
-            public static void Deactivate()
-            {
-                active = false;
-            }
+            context.Canvas = selected.GetComponentInParent<WorldFlowCanvas>(true);
+            context.Object = selected.GetComponentInParent<CanvasObject>(true);
+            context.Layer = selected.GetComponentInParent<CanvasLayer>(true);
 
-            public static void RefreshContext()
-            {
-            }
+            if (context.Object == null && context.Layer == null)
+                context.ActiveCoreObjectTool = WorldFlowEditorContext.CoreObjectTool.None;
 
-            public static void OnSceneGUI(SceneView view)
-            {
-            }
+            if (context.Layer != null)
+                context.SelectedComponent = context.Layer;
+            else if (context.Object != null)
+                context.SelectedComponent = context.Object;
+            else if (context.Canvas != null)
+                context.SelectedComponent = context.Canvas;
+        }
 
-            public static void OnOverlayGUI()
-            {
-            }
+        public static void SetActiveCoreObjectTool(WorldFlowEditorContext.CoreObjectTool tool)
+        {
+            RefreshContext();
+            context.ActiveCoreObjectTool = tool;
+
+            if (tool == WorldFlowEditorContext.CoreObjectTool.None)
+                ToolManager.SetActiveContext<GameObjectToolContext>();
+            else
+                ToolManager.SetActiveContext<WorldFlowToolContext>();
+        }
+
+        public static void OnSceneGUI(SceneView view)
+        {
+        }
+
+        public static void OnOverlayGUI()
+        {
         }
     }
 }

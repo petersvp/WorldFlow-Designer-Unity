@@ -1,8 +1,7 @@
-using System.Collections.Generic;
 using UnityEngine;
-using WorldFlow.Core;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow
+namespace PiDev.WorldFlow
 {
     /// <summary>Root component for a WorldFlow Canvas workspace containing independent Canvas objects.</summary>
     public class WorldFlowCanvas : MonoBehaviour
@@ -12,8 +11,5 @@ namespace WorldFlow
 
         [Tooltip("Should the canvas be infinite?")]
         public bool infinite = false;
-
-        [Tooltip("CanvasObject components on child GameObjects. Each object owns its own layer stack and build result.")]
-        public List<CanvasObject> objects;
     }
 }

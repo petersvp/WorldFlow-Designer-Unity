@@ -1,6 +1,6 @@
 using System.Collections.Generic;
 
-namespace WorldFlow
+namespace PiDev.WorldFlow
 {
     /// <summary>An edge set and its modifier-specific distance in mesh units.</summary>
     public struct EdgeSelection

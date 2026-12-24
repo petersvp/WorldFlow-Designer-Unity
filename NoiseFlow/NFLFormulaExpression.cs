@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using WorldFlow.Noise;
+using PiDev.WorldFlow.Noise;
 
-namespace WorldFlow.Noise.Graph
+namespace PiDev.WorldFlow.Noise.Graph
 {
     internal abstract class NFLFormulaExpression { }
 
