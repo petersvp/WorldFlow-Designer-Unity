@@ -4,9 +4,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using UnityEngine;
-using WorldFlow;
+using PiDev.WorldFlow;
 
-namespace TileVox.Meshing
+namespace PiDev.TileVox.Meshing
 {
     /// <summary>Builds an indexed isosurface from signed voxel densities.</summary>
     /// <remarks>Range contains inclusive cube origins. Density samples sit at voxel centers.

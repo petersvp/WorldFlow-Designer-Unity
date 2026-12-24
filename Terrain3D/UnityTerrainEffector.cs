@@ -1,9 +1,9 @@
-using UnityEngine;
+using PiDev.WorldFlow.Core;
 
-namespace WorldFlow.Terrain
+namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>Canvas terrain object that applies compatible heightfield layers to Unity Terrain.</summary>
-    public class UnityTerrainEffector : MonoBehaviour
+    public class UnityTerrainEffector : CanvasObject
     {
     }
 }
