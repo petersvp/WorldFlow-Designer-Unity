@@ -31,10 +31,11 @@ namespace PiDev.WorldFlow.Terrain
             MergeConstraints,
         }
 
-        [Header("Common Settings")]
         public TerrainCommonSettings commonSettings = new();
 
-        [Header("Dual Contouring Settings")]
         public DualContouringSettings dualContouringSettings = new();
+
+        [Tooltip("Terrain-object-local convex hull cutters and mask behavior for this Hermite terrain.")]
+        public ClippingSettings clippingSettings = new();
     }
 }

@@ -48,9 +48,8 @@ namespace PiDev.WorldFlow.Core
     /// <summary>Exposes a volume for operations on compatible Canvas layers.</summary>
     public interface IVolumeProvider
     {
-        // TODO: How do we expose convex volume data for use in CSG and other volume-based workflows?
-        // We could expose a convex hull, or a set of convex hulls,
-        // We need to decide on a common representation that can be used by all volume-based workflows.
+        /// <summary>Returns serializable or runtime volume data implementing IVolume.</summary>
+        IVolume GetVolume();
     }
 
     /// <summary>Builds or modifies content from supplied volume data.</summary>

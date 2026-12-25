@@ -4,6 +4,12 @@ using UnityEngine;
 namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>WorldFlow heightfield terrain and surface-detail object.</summary>
+    /// <remarks>
+    /// GeometryClipmaps is the origin-relative, GPU-resident realtime rendering path. It must not read
+    /// generated geometry back to a Unity Mesh or MeshFilter for runtime drawing. MeshFilter/MeshCollider
+    /// output is a separate baked or edit-time path. A lower-quality CPU mesh may be generated at edit
+    /// time for a physics collider.
+    /// </remarks>
     public class HeightfieldObject : CanvasObject
     {
         public enum MeshingMode
@@ -16,8 +22,9 @@ namespace PiDev.WorldFlow.Terrain
             // Suitable for baking, localized regeneration and dynamic rendering.
             QuadTree,
 
-            // BEST for CAMERA FITTED meshing. Origin-relative nested grids with decreasing resolution.
-            // Ideal for infinite terrain, oceans and GPU-driven indirect rendering.
+            // Origin-relative nested grids with decreasing resolution. This is the intended GPU-resident
+            // realtime terrain rendering mode. Runtime drawing must not depend on GPU readback to MeshFilter.
+            // Ideal for infinite terrain and oceans. Edit-time physics may use a separate lower-quality CPU mesh.
             GeometryClipmaps,
 
             // GPU-parallel adaptive triangle subdivision using concurrent binary trees.
@@ -31,15 +38,14 @@ namespace PiDev.WorldFlow.Terrain
 
         public enum HeightfieldDomainType
         {
+            /// <summary>Uses the terrain bounding volume as a quad footprint under the hood.</summary>
             Quad,
-            Sphere,
-            InfinitePlane,
-        }
 
-        public enum DefaultClippingMode
-        {
-            Inclusive,
-            Exclusive,
+            /// <summary>Uses a terrain-local center and radius. Scene view visualizes this mode as a terrain-aligned cylinder.</summary>
+            Sphere,
+
+            /// <summary>Uses an unbounded plane function. Generated terrain is limited to meshGenerationRadius around the selected meshing origin.</summary>
+            InfinitePlane,
         }
 
         public enum LayerBlendMode
@@ -56,10 +62,11 @@ namespace PiDev.WorldFlow.Terrain
             Difference,
         }
 
-        [Header("Common Settings")]
         public TerrainCommonSettings commonSettings = new();
 
-        [Header("Heightfield Settings")]
         public HeightfieldSettings heightfieldSettings = new();
+
+        [Tooltip("Terrain-object-local convex hull cutters and mask behavior for this heightfield.")]
+        public ClippingSettings clippingSettings = new();
     }
 }

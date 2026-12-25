@@ -190,7 +190,7 @@ namespace PiDev.WorldFlow.Editor
         internal const float EntryTextLeft = 48f;
         internal const float EntryTextRight = 8f;
         internal const float EntryButtonLeftInset = 1f;
-        internal const float PopupOffset = 36f;
+        internal const float PopupOffset = 26f;
         static readonly EntryDefinition emptyCanvas = new EntryDefinition(
             "wfFCanvas", "Empty Canvas", "Create an empty WorldFlow canvas",
             createsCanvasObject: false, action: CreateEmptyCanvas);

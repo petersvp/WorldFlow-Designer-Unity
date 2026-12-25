@@ -4,6 +4,11 @@ using UnityEngine;
 namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>Density-field terrain object with adaptive volumetric meshing.</summary>
+    /// <remarks>
+    /// Density has normalized signed semantics in the range -1 to 1, with a fixed zero isosurface.
+    /// Density values are not required to be true signed distances. Prototype MCTest storage quantizes
+    /// signed values to sbyte while preserving the zero crossing.
+    /// </remarks>
     public class DensityFieldObject : CanvasObject
     {
         public enum MeshingMode
@@ -34,10 +39,11 @@ namespace PiDev.WorldFlow.Terrain
             Multiply,
         }
 
-        [Header("Common Settings")]
         public TerrainCommonSettings commonSettings = new();
 
-        [Header("Density Field Settings")]
         public DensityFieldSettings densityFieldSettings = new();
+
+        [Tooltip("Terrain-object-local convex hull cutters and mask behavior for this density field.")]
+        public ClippingSettings clippingSettings = new();
     }
 }

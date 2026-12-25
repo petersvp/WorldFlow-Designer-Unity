@@ -581,17 +581,40 @@ namespace PiDev.WorldFlow
         public static Vector3 operator *(float scale, MeshVertex vertex) => vertex.position * scale;
     }
 
-    /// <summary>Volume data represented as a set of V-convex-hulls.</summary>
+    /// <summary>Provides convex-hull point data to WorldFlow volume consumers such as terrain clippers.</summary>
     public interface IVolume
     {
-        public IList<ConvexHullPoints> GetHulls();
+        IList<ConvexHullPoints> GetHulls();
+    }
+
+    /// <summary>Base class for serializable volume representations that expose convex hull point data to consumers.</summary>
+    /// <remarks>
+    /// Hull vertices are stored in the owning volume source's local coordinate space. Consumers transform
+    /// them into the coordinate space required by their operation. Managed-reference serialization can be
+    /// considered when WorldFlow begins storing polymorphic volume representations in serialized fields.
+    /// </remarks>
+    [Serializable]
+    public abstract class VolumeBase : IVolume
+    {
+        public abstract IList<ConvexHullPoints> GetHulls();
+    }
+
+    /// <summary>Basic serializable volume represented as a decomposition into convex point hulls.</summary>
+    /// <remarks>Use this representation for simple volume cutters and inside/outside clipping tools.</remarks>
+    [Serializable]
+    public class BasicPointsVolume : VolumeBase
+    {
+        [Tooltip("Convex hull decomposition of this volume. Each entry stores the vertices of one convex hull.")]
+        public ConvexHullPoints[] hulls;
+        public override IList<ConvexHullPoints> GetHulls() => hulls;
     }
 
     /// <summary>Convex hull data represented as a set of vertices.</summary>
     [Serializable]
     public class ConvexHullPoints
     {
-        public List<MeshVertex> vertices = new List<MeshVertex>();
+        [Tooltip("Vertices defining this convex hull in the owning volume source's local coordinate space.")]
+        public List<MeshVertex> vertices;
     }
 
     /// <summary>Convex hull data represented as a set of bounding half-space planes (H-rep).</summary>

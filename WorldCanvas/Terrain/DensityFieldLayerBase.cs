@@ -6,7 +6,6 @@ namespace PiDev.WorldFlow.Terrain
     /// <summary>Abstract layer that provides density and optional biome-map data.</summary>
     public abstract class DensityFieldLayerBase : CanvasLayer, IDensityFieldSource, IBiomeMapSource
     {
-        [Header("Layer Composition")]
         [Tooltip("Operation applied to the accumulated density and this layer's density values.")]
         [HideInInspector]
         public DensityFieldObject.LayerBlendMode blendMode = DensityFieldObject.LayerBlendMode.Replace;

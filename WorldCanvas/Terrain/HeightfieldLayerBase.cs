@@ -4,9 +4,8 @@ using UnityEngine;
 namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>Abstract base for layers that contribute heightfield data.</summary>
-    public abstract class HeightfieldLayerBase : CanvasLayer
+    public abstract class HeightfieldLayerBase : CanvasLayer, IBiomeMapSource
     {
-        [Header("Layer Composition")]
         [Tooltip("Operation applied to the accumulated heightfield and this layer's height values.")]
         [HideInInspector]
         public HeightfieldObject.LayerBlendMode blendMode = HeightfieldObject.LayerBlendMode.Replace;

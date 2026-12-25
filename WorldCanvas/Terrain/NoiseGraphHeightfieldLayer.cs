@@ -12,7 +12,7 @@ namespace PiDev.WorldFlow.Terrain
         public NFLGraphNodeResult heightMap;
         public float planeScale = 1f;
         public float heightScale = 1f;
-        public Range3DF dataBoundaries;
+        public Vector3 dataOffset;
 
         [Header("Biome Map system")]
         public bool useBiomeMaps = false;

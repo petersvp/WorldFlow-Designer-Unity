@@ -6,7 +6,6 @@ namespace PiDev.WorldFlow.Terrain
     /// <summary>Abstract layer that contributes Hermite surface constraints to Dual Contouring terrain.</summary>
     public abstract class HermiteLayerBase : CanvasLayer
     {
-        [Header("Layer Composition")]
         [Tooltip("Operation used to combine this layer's Hermite data with the accumulated surface.")]
         [HideInInspector]
         public DualContouringObject.LayerBlendMode blendMode = DualContouringObject.LayerBlendMode.Replace;

@@ -1,5 +1,6 @@
 using UnityEditor;
 using UnityEngine;
+using PiDev.WorldFlow.Core;
 using PiDev.WorldFlow.Terrain;
 
 namespace PiDev.WorldFlow.Editor
@@ -175,6 +176,13 @@ namespace PiDev.WorldFlow.Editor
 
     public abstract class TerrainLayerDefaultInspector : UnityEditor.Editor
     {
+        const float AlphaMinimum = 0f;
+        const float AlphaMaximum = 1f;
+        const float StateIconControlWidth = 18f;
+        const float InactiveStateIconOpacity = 0.2f;
+
+        static GUIStyle stateIconToggleStyle;
+
         protected abstract bool IsSmoothnessMode(string modeName);
 
         public override void OnInspectorGUI()
@@ -182,14 +190,72 @@ namespace PiDev.WorldFlow.Editor
             serializedObject.Update();
 
             SerializedProperty blendMode = serializedObject.FindProperty("blendMode");
+            SerializedProperty alpha = serializedObject.FindProperty("alpha");
             SerializedProperty smoothness = serializedObject.FindProperty("smoothness");
-            if (blendMode != null && smoothness != null && blendMode.propertyType == SerializedPropertyType.Enum &&
+            SerializedProperty isEnabled = serializedObject.FindProperty("isEnabled");
+            SerializedProperty isLocked = serializedObject.FindProperty("isLocked");
+            bool showSmoothness = blendMode != null && smoothness != null &&
+                blendMode.propertyType == SerializedPropertyType.Enum &&
                 blendMode.enumValueIndex >= 0 && blendMode.enumValueIndex < blendMode.enumNames.Length &&
-                IsSmoothnessMode(blendMode.enumNames[blendMode.enumValueIndex]))
+                IsSmoothnessMode(blendMode.enumNames[blendMode.enumValueIndex]);
+
+            EditorGUILayout.BeginHorizontal();
+            if (isLocked != null && isEnabled != null)
+                DrawStateToggles(isLocked, isEnabled);
+            if (blendMode != null)
+                EditorGUILayout.PropertyField(blendMode, GUIContent.none);
+            if (alpha != null && alpha.propertyType == SerializedPropertyType.Float)
+                alpha.floatValue = EditorGUILayout.Slider(alpha.floatValue, AlphaMinimum, AlphaMaximum);
+            EditorGUILayout.EndHorizontal();
+
+            if (showSmoothness)
                 EditorGUILayout.PropertyField(smoothness);
 
-            DrawDefaultInspector();
+            DrawPropertiesExcluding(serializedObject, "m_Script", "blendMode", "alpha", "smoothness");
             serializedObject.ApplyModifiedProperties();
+        }
+
+        static void DrawStateToggles(SerializedProperty isLocked, SerializedProperty isEnabled)
+        {
+            CanvasElement canvasElement = isLocked.serializedObject.targetObject as CanvasElement;
+            bool effectiveLock = canvasElement != null && canvasElement.IsLocked();
+            bool inheritedLock = effectiveLock && !isLocked.boolValue;
+
+            GUIContent lockIcon = WorldFlowIcons.GetRasterizedSvg(effectiveLock ? "wfLock" : "wfUnlock",
+                string.Empty, inheritedLock ? "Locked by parent Canvas object" :
+                effectiveLock ? "Unlock this layer" : "Lock this layer", ContentType.Icon);
+            GUIContent eyeIcon = WorldFlowIcons.GetRasterizedSvg("wfEye", string.Empty,
+                isEnabled.boolValue ? "Disable this layer" : "Enable this layer", ContentType.Icon);
+
+            using (new EditorGUI.DisabledScope(inheritedLock))
+            {
+                isLocked.boolValue = DrawStateIconToggle(isLocked.boolValue, effectiveLock, lockIcon);
+            }
+            isEnabled.boolValue = DrawStateIconToggle(isEnabled.boolValue, isEnabled.boolValue, eyeIcon);
+        }
+
+        static bool DrawStateIconToggle(bool value, bool isOn, GUIContent icon)
+        {
+            Rect rect = GUILayoutUtility.GetRect(StateIconControlWidth, EditorGUIUtility.singleLineHeight,
+                GUILayout.Width(StateIconControlWidth));
+            if (stateIconToggleStyle == null)
+            {
+                stateIconToggleStyle = new GUIStyle(GUIStyle.none)
+                {
+                    alignment = TextAnchor.MiddleCenter,
+                    imagePosition = ImagePosition.ImageOnly,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0)
+                };
+            }
+
+            Color previousColor = GUI.color;
+            Color iconColor = previousColor;
+            iconColor.a *= isOn ? 1f : InactiveStateIconOpacity;
+            GUI.color = iconColor;
+            bool nextValue = GUI.Toggle(rect, value, icon, stateIconToggleStyle);
+            GUI.color = previousColor;
+            return nextValue;
         }
     }
 

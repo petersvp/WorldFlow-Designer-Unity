@@ -3,7 +3,7 @@ using UnityEngine;
 
 namespace PiDev.WorldFlow.Core
 {
-    /// <summary>Axis-aligned floating-point bounds in a Canvas-local coordinate space.</summary>
+    /// <summary>Axis-aligned floating-point bounds in a local coordinate space.</summary>
     /// <remarks>Extents are half-sizes along each axis.</remarks>
     [Serializable]
     public struct Range3DF
