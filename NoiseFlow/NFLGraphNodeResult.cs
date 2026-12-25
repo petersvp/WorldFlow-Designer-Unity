@@ -14,6 +14,7 @@ namespace PiDev.WorldFlow.Noise.Graph
         [SerializeField, HideInInspector] private string nodeId;
         [NonSerialized] private NFLGraph compiledGraph;
         [NonSerialized] private int compiledProgramIndex = -1;
+        [NonSerialized] private bool hasInstructions;
         [NonSerialized] private NFLGraphRegisterGpuProgram program;
         [NonSerialized] private ComputeShader textureShader;
 
@@ -21,6 +22,19 @@ namespace PiDev.WorldFlow.Noise.Graph
         public string NodeId => nodeId;
 
         public void InvalidateProgram() => ReleaseProgram();
+
+        /// <summary>Bind the cached interpreter for a custom sampling kernel. Dispatch at most the
+        /// returned number of invocations per batch, restarting register indices at zero each time.
+        /// The result asset retains ownership of all bound buffers.</summary>
+        internal int BindSamples(ComputeShader shader, int kernel, int count, out int programIndex)
+        {
+            if (graph == null || string.IsNullOrEmpty(nodeId) || !EnsureProgram() || !hasInstructions)
+                throw new InvalidOperationException($"Missing or invalid NoiseFlow output on {name}.");
+            programIndex = compiledProgramIndex;
+            int batch = Mathf.Min(count, Mathf.Max(1, MaxRegisterBufferBytes / Vector4Stride / program.RegisterCount));
+            program.Bind(shader, kernel, batch);
+            return batch;
+        }
 
         public void SetSource(NFLGraph sourceGraph, string sourceNodeId)
         {
@@ -230,6 +244,7 @@ namespace PiDev.WorldFlow.Noise.Graph
             NFLGraphRegisterBytecode bytecode = NFLGraphRegisterCompiler.Compile(graph);
             if (nodeIndex >= bytecode.ProgramCount) return false;
             program = new NFLGraphRegisterGpuProgram(bytecode);
+            hasInstructions = bytecode.Programs[nodeIndex].y > 0;
             compiledGraph = graph;
             compiledProgramIndex = nodeIndex;
             return true;

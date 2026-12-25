@@ -1,0 +1,289 @@
+#pragma kernel ClearField
+#pragma kernel RestoreField
+#pragma kernel BlendNoise
+#pragma kernel BlendImage
+#pragma kernel NoiseBiome
+#pragma kernel ImageBiome
+#pragma kernel ClearSlots
+#pragma kernel CountSlots
+#pragma kernel PrefixSlots
+#pragma kernel ScatterSlots
+#pragma kernel BuildVertices
+#pragma kernel BuildIndices
+#pragma kernel ResetAdaptive
+#pragma kernel ReduceQuad
+#pragma kernel MarkQuad
+#pragma kernel QuadDispatch
+#pragma kernel EmitQuad
+#pragma kernel ClearBits
+#pragma kernel ReduceDiamonds
+#pragma kernel UpdateBits
+#pragma kernel CountBits
+#pragma kernel SumTree
+#pragma kernel TreeDispatch
+#pragma kernel EmitBinary
+#include "Packages/com.pidev.worldflow/Resources/wfNoiseFlow/NoiseFlowRegisterInterpreter.hlsl"
+
+#define GRID_THREADS 64
+struct Chunk
+{
+    int2 start;
+    uint2 cells;
+    uint vertexBase, indexBase;
+    int scale, slot;
+    int4 ring;
+    int4 oldRect;
+    int oldBase, oldPitch, reserved0, reserved1;
+};
+#include "HeightfieldVertex.hlsl"
+
+StructuredBuffer<Chunk> _Chunks;
+StructuredBuffer<float> _PreviousField;
+RWStructuredBuffer<float> _Heights;
+RWStructuredBuffer<Vertex> _Vertices;
+RWStructuredBuffer<uint> _Indices;
+uint _Pitch, _TileArea, _First, _Count;
+int _Halo, _Coarsest;
+float _MorphWidth;
+float2 _Anchor;
+float _Spacing;
+float4 _Footprint; // min XZ, max XZ
+float4 _Circle; // center XZ, squared radius, enabled
+float3 _Origin;
+float4x4 _TerrainToWorld;
+float4 _ImageRect;
+float2 _ImageY;
+Texture2D<float4> _Image;
+SamplerState sampler_linear_clamp;
+uint _Node, _Blend;
+float3 _Offset;
+float _Frequency, _Amplitude, _Alpha, _Smoothness;
+
+// A shared integer lattice keeps duplicate edge samples and the one-sample normal halo identical.
+float2 GridXZ(int2 grid)
+{
+    float2 p = _Anchor + float2(grid) * _Spacing;
+    return _Circle.w > 0 ? p : clamp(p, _Footprint.xy, _Footprint.zw);
+}
+
+bool Locate(uint threadIndex, out uint address, out Chunk chunk, out int2 local)
+{
+    address = _First + threadIndex;
+    chunk = _Chunks[address / _TileArea];
+    uint offset = address % _TileArea;
+    local = int2(offset % _Pitch, offset / _Pitch) - _Halo;
+    return all(local <= int2(chunk.cells) + _Halo);
+}
+
+float SmoothLower(float a, float b)
+{
+    if (_Smoothness <= 0) return min(a, b);
+    float t = saturate(1 - abs(a - b) / _Smoothness);
+    return min(a, b) - 0.25 * _Smoothness * t * t;
+}
+
+// HeightfieldObject.LayerBlendMode. Zero divisors leave the accumulator unchanged.
+void Compose(uint address, float b, float coverage)
+{
+    float a = _Heights[address];
+    float result = b;
+    switch (_Blend)
+    {
+        case 1: result = a + b; break;
+        case 2: result = a - b; break;
+        case 3: result = a * b; break;
+        case 4: result = b == 0 ? a : a / b; break;
+        case 5: result = min(a, b); break;
+        case 6: result = max(a, b); break;
+        case 7: result = SmoothLower(a, b); break;
+        case 8: result = -SmoothLower(-a, -b); break;
+        case 9: result = abs(a - b); break;
+    }
+    _Heights[address] = lerp(a, result, saturate(_Alpha * coverage));
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void ClearField(uint id : SV_DispatchThreadID)
+{
+    if (id < _Count) _Heights[_First + id] = 0;
+}
+
+bool Cached(Chunk c, int2 p)
+{
+    return c.oldPitch != 0 && all(p >= c.oldRect.xy) && all(p <= c.oldRect.zw);
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void RestoreField(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint address; Chunk chunk; int2 local;
+    if (!Locate(id, address, chunk, local)) return;
+    float h = 0;
+    [branch] if (Cached(chunk,local)) h = _PreviousField[chunk.oldBase + local.y*chunk.oldPitch + local.x];
+    _Heights[address] = h;
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void BlendNoise(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint address; Chunk chunk; int2 local;
+    if (!Locate(id, address, chunk, local)) return;
+    float2 p = GridXZ((chunk.start + local) * chunk.scale);
+    [branch] if (Cached(chunk,local)) return;
+    float3 domain = float3(p * _Frequency, 0) + _Offset.xzy;
+    float h = EvaluateRegisterProgram(_Node, domain, 2, id).x;
+    Compose(address, h * _Amplitude, 1);
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void BlendImage(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint address; Chunk chunk; int2 local;
+    if (!Locate(id, address, chunk, local)) return;
+    float2 p = GridXZ((chunk.start + local) * chunk.scale);
+    [branch] if (Cached(chunk,local)) return;
+    float3 world = mul(_TerrainToWorld, float4(p.x, 0, p.y, 1)).xyz;
+    float2 uv = (world.xz - _ImageRect.xy) / _ImageRect.zw;
+    if (any(uv < 0) || any(uv > 1)) return;
+    float4 texel = _Image.SampleLevel(sampler_linear_clamp, uv, 0);
+    float worldY = _ImageY.x + texel.r * _ImageY.y;
+    Compose(address, (worldY - world.y) / _TerrainToWorld._m11, texel.a);
+}
+
+float3 Surface(uint i, int2 grid, int scale, int stride)
+{
+    float2 span = GridXZ((grid + stride) * scale) - GridXZ((grid - stride) * scale);
+    float dx = span.x > 0 ? (_Heights[i+stride] - _Heights[i-stride]) / span.x : 0;
+    float dz = span.y > 0 ? (_Heights[i+stride*_Pitch] - _Heights[i-stride*_Pitch]) / span.y : 0;
+    return float3(_Heights[i], dx, dz);
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void BuildVertices(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint i; Chunk chunk; int2 local;
+    if (!Locate(id, i, chunk, local)) return;
+    if (any(local < 0) || any(local > int2(chunk.cells))) return;
+    int2 grid = chunk.start + local;
+    int s = chunk.scale;
+    float3 surface = Surface(i, grid, s, 1);
+    if (_Halo > 1 && s < _Coarsest)
+    {
+        int2 edge = min(grid - chunk.ring.xy, chunk.ring.zw - grid);
+        float blend = saturate(1 - min(edge.x, edge.y) / _MorphWidth);
+        if (blend > 0)
+        {
+            // Collapse alternate perimeter vertices onto coarse lattice points. The last
+            // partial cell on a finite footprint must still reach its clamped endpoint.
+            int2 odd = grid & 1;
+            if (min(edge.x, edge.y) == 0)
+            {
+                int2 shift = -odd;
+                if (_Circle.w == 0)
+                {
+                    float2 p0 = GridXZ(grid * s);
+                    if (p0.x >= _Footprint.z) shift.x = odd.x;
+                    if (p0.y >= _Footprint.w) shift.y = odd.y;
+                }
+                grid += shift;
+                i += shift.x + shift.y * (int)_Pitch;
+                surface = Surface(i, grid, s, 2);
+            }
+            else
+            {
+                // Coarse cells use the (0,1)-(1,0) diagonal.
+                int2 delta = int2(odd.x, -odd.y);
+                int offset = delta.x + delta.y * (int)_Pitch;
+                float3 coarse = (Surface(i-offset, grid-delta, s, 2) +
+                                 Surface(i+offset, grid+delta, s, 2)) * 0.5;
+                surface = lerp(surface, coarse, blend);
+            }
+        }
+    }
+    float2 p = GridXZ(grid * s);
+    float dx = surface.y, dz = surface.z;
+    Vertex v;
+    v.position = float4(float3(p.x, surface.x, p.y) - _Origin, 1);
+    v.normal = float4(normalize(float3(-dx, 1, -dz)), 0);
+    v.tangent = float4(normalize(float3(1, dx, 0)), -1);
+    v.uv = float4(p, 0, 0);
+    v.weights = float4(1,0,0,0);
+    v.ids = float4(0,1,2,3);
+    _Vertices[chunk.vertexBase + local.y * (chunk.cells.x + 1) + local.x] = v;
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void BuildIndices(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint i; Chunk chunk; int2 local;
+    if (!Locate(id, i, chunk, local)) return;
+    if (any(local < 0) || any(local >= int2(chunk.cells))) return;
+    uint row = chunk.cells.x + 1;
+    uint a = chunk.vertexBase + local.y * row + local.x;
+    uint b = a + row, c = a + 1, d = b + 1;
+    // Keep only whole cells inside circular generation limits. Degenerates preserve fixed offsets.
+    if (_Circle.w > 0)
+    {
+        float2 low = GridXZ((chunk.start + local) * chunk.scale) - _Circle.xy;
+        float2 high = GridXZ((chunk.start + local + 1) * chunk.scale) - _Circle.xy;
+        float2 farthest = max(abs(low), abs(high));
+        if (dot(farthest, farthest) > _Circle.z) b = c = d = a;
+    }
+    uint dst = chunk.indexBase + (local.y * chunk.cells.x + local.x) * 6;
+    if (_Halo > 1 && chunk.scale < _Coarsest && all(chunk.start + local + 1 == chunk.ring.zw))
+    {
+        _Indices[dst] = a; _Indices[dst+1] = b; _Indices[dst+2] = d;
+        _Indices[dst+3] = a; _Indices[dst+4] = d; _Indices[dst+5] = c;
+        return;
+    }
+    _Indices[dst] = a; _Indices[dst+1] = b; _Indices[dst+2] = c;
+    _Indices[dst+3] = c; _Indices[dst+4] = b; _Indices[dst+5] = d;
+}
+
+#include "AdaptiveHeightfield.hlsl"
+#include "MaterialSlots.hlsl"
+
+Texture2D<float4> _BiomeImage;
+float4 _LayerIds;
+uint _RedBlend, _FixedWeights;
+
+#include "TerrainPalette.hlsl"
+void ComposeBiome(uint index, Vertex v, float4 map, float coverage)
+{
+    BlendPalette(v, map, coverage, _LayerIds, _RedBlend, _FixedWeights, _Alpha);
+    _Vertices[index] = v;
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void NoiseBiome(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint address; Chunk c; int2 p;
+    if (!Locate(id,address,c,p)) return;
+    if (any(p < 0) || any(p > int2(c.cells))) return;
+    uint index = VertexAt(c,p);
+    Vertex v = _Vertices[index];
+    float3 domain = float3(v.uv.xy * _Frequency, 0) + _Offset.xzy;
+    ComposeBiome(index, v, EvaluateRegisterProgram(_Node, domain, 2, id), 1);
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void ImageBiome(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint address; Chunk c; int2 p;
+    if (!Locate(id,address,c,p)) return;
+    if (any(p < 0) || any(p > int2(c.cells))) return;
+    uint index = VertexAt(c,p);
+    Vertex v = _Vertices[index];
+    float3 world = mul(_TerrainToWorld, float4(v.uv.x,0,v.uv.y,1)).xyz;
+    float2 uv = (world.xz - _ImageRect.xy) / _ImageRect.zw;
+    if (any(uv < 0) || any(uv > 1)) return;
+    ComposeBiome(index, v, _BiomeImage.SampleLevel(sampler_linear_clamp,uv,0),
+        _Image.SampleLevel(sampler_linear_clamp,uv,0).a);
+}

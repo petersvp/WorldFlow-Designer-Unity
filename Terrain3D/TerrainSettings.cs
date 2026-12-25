@@ -93,27 +93,51 @@ namespace PiDev.WorldFlow.Terrain
         Exclusive,
     }
 
-    /// <summary>Volume cutter selection and masking behavior for one terrain object.</summary>
+    /// <summary>Inline volume cutters and masking behavior for one terrain object.</summary>
+    /// <remarks>
+    /// BasicPointsVolume values stored here use the terrain object's local coordinate space. Scene cutter
+    /// sources on descendant GameObjects instead use their own GameObject local space and full hierarchy
+    /// transform. A mesher must preserve the layer child hierarchy while resolving those scene sources.
+    /// Heightfields and density fields combine inline hulls and active Volume descendants into
+    /// one union. Disabled layers exclude their cutters. Each nonempty hull needs four or more
+    /// non-coplanar points. Resident rendering masks fragments without changing grid connectivity.
+    /// Baking splits triangles against the same planes after readback and leaves cut edges open.
+    /// </remarks>
     [Serializable]
     public class ClippingSettings
     {
-        [Tooltip("Basic point-hull volumes used as terrain cutters. Each volume may contain multiple convex hulls.")]
+        [Tooltip("Inline basic point-hull cutters in this terrain object's local space. Each volume may contain multiple convex hulls.")]
         public BasicPointsVolume[] clippingVolumes;
 
         /// <summary>Inclusive keeps terrain inside hulls. Exclusive keeps terrain outside hulls.</summary>
-        [Tooltip("When clipping hulls are present, Inclusive shows terrain inside them. Exclusive shows terrain outside them. When clippingVolumes is null, empty, or contains no hulls, inclusiveClippingIsStrict determines whether terrain is shown.")]
+        [Tooltip("Inclusive keeps the union of inline and active scene hulls. Exclusive removes it. With no hulls, Inclusive Clipping Is Strict controls visibility in Inclusive mode.")]
         public ClippingMode defaultClippingMode = ClippingMode.Inclusive;
 
         /// <summary>With Inclusive mode and no hulls, true hides all terrain. False shows all terrain until a hull is added.</summary>
-        [Tooltip("When defaultClippingMode is Inclusive and clippingVolumes is null, empty, or contains no hulls, enabled hides the entire terrain. Disabled shows everything until a hull is added, then the hulls mask the terrain.")]
+        [Tooltip("In Inclusive mode, hide the terrain when there are no inline or active scene hulls. Otherwise show everything until a hull is added.")]
         public bool inclusiveClippingIsStrict;
 
     }
 
     /// <summary>Shared settings for a terrain object's meshing and rendering inputs.</summary>
+    /// <remarks>
+    /// Every terrain mesher processes chunks independently. Heightfields and density fields bind texture arrays as
+    /// _WfTextureArray0, _WfTextureArray1, etc. The supplied URP shader interprets array 0 as
+    /// albedo and array 1 as optional linear tangent-space XYZ normals encoded in RGB [0,1].
+    /// Additional arrays are available to custom shaders. MaterialSlots binds only array i as
+    /// _WfTextureArray0 on draw i. SingleMaterial and MaterialSlots sample slice zero.
+    /// UV0 is local XZ. Density uses object-local triplanar projections in the shared shader.
+    /// Fixed splatting UV1 stores weights for slices 0..3. Indexed UV1 stores
+    /// the four strongest weights, UV2 their integer slice IDs (0..15). Slots use the largest
+    /// summed corner weight per triangle, breaking ties by lowest ID. Color is white.
+    /// Biomes start at material zero and compose bottom-up with layer alpha and image height
+    /// alpha, independently of height arithmetic. Zero-sum maps leave previous weights intact.
+    /// </remarks>
     [Serializable]
     public class TerrainCommonSettings
     {
+        public const int HeightfieldPaletteSize = 16;
+        public const int HeightfieldInfluences = 4;
         [Tooltip("Defines the spatial reference point for mesh generation and adaptive refinement.")]
         public MeshingOriginMode meshOriginMode = MeshingOriginMode.Default;
 
@@ -166,7 +190,7 @@ namespace PiDev.WorldFlow.Terrain
         [Tooltip("If true, the underlying terrain representation may change frequently at runtime.")]
         public bool terrainIsRuntimeDynamic;
 
-        [Tooltip("Defines when automatic runtime mesh regeneration is performed.")]
+        [Tooltip("OnAwake requests generation on enable. EveryFrame rebuilds resident modes or rebakes density each frame. Adaptive Delaunay requires OnAwake or an explicit request. None and Manual permit explicit requests only.")]
         public UpdateMode updateMode = UpdateMode.None;
     }
 
@@ -196,9 +220,28 @@ namespace PiDev.WorldFlow.Terrain
         [Min(0.001f)]
         public float meshSampleSpacing = 1f;
 
-        [Tooltip("When meshingMode is AdaptiveDelaunayTriangulation, controls the maximum permitted geometric approximation error that drives refinement.")]
+        [Tooltip("Minimum vertical half-size of the resident draw bounds in local units. Cover the full elevation range, including procedural displacement.")]
+        [Min(0f)]
+        public float residentVerticalExtent = 1000f;
+
+        [Tooltip("Local elevation error for QuadTree, ConcurrentBinaryTrees and adaptive Delaunay refinement. Zero retains all measurable detail.")]
         [Min(0f)]
         public float maxGeometricError = 0.1f;
+
+        [Range(0f, 1f), Tooltip("Maximum material weight variation for adaptive heightfield simplification. Lower values retain more biome detail.")]
+        public float maxBiomeError = 0.05f;
+
+        [Min(0.001f), Tooltip("Distance in local XZ before QuadTree and ConcurrentBinaryTrees may coarsen. Each subsequent level doubles the distance.")]
+        public float lodBaseDistance = 32f;
+
+        [Min(4), Tooltip("Half-width of each snapped clipmap level in samples, rounded up to even. The last ring covers the remaining domain.")]
+        public int clipmapHalfExtent = 64;
+
+        [Min(1), Tooltip("Width of the height and normal transition to the next coarser ring in samples.")]
+        public int clipmapMorphWidth = 8;
+
+        [Tooltip("Reuse static samples across automatic clipmap updates. Mark dynamic fields or images as dynamic to disable reuse. Explicitly request meshing after changing layer inputs.")]
+        public bool reuseClipmapSamples = true;
 
         [Tooltip("When the selected heightfield meshing mode emits chunked geometry, sets each chunk's size in terrain-object-local units.")]
         public float chunkSize = 512f;
@@ -208,10 +251,26 @@ namespace PiDev.WorldFlow.Terrain
     }
 
     [Serializable]
-    public class DensityFieldSettings
+    public abstract class VolumeFieldSettings
     {
-        [Tooltip("The algorithm used to extract geometry from the density field.")]
-        public DensityFieldObject.MeshingMode meshingMode = DensityFieldObject.MeshingMode.MarchingCubes;
+        [Tooltip("Enable indirect GPU rendering. Dual Marching Cubes stays baked pending hardware profiling.")]
+        public bool resident;
+        public virtual bool UseResident => resident;
+
+        [Min(1), Tooltip("Shared GPU pool in triangles, rounded up to 16-triangle pages. Each nonempty chunk uses whole pages. Overflow hides the affected batch. Increase capacity and request a full rebuild.")]
+        public int residentTriangleCapacity = 65536;
+
+        [Tooltip("First chunk relative to Chunking Offset, inclusive. Chunk (0,0,0) begins at that offset.")]
+        public Vector3Int firstChunk = new(-1,-1,-1);
+
+        [Tooltip("Finite chunk window. Generation radius additionally culls distant chunks. Chunk size must be an integer multiple of voxel size.")]
+        public Vector3Int chunkCounts = new(2,2,2);
+
+        [Tooltip("Readable linear XZ resolution map over the chunk window. Red 0 permits maxLOD, red 1 forces base resolution. Each chunk uses its highest requested detail.")]
+        public Texture2D resolutionMap;
+
+        [Min(0.0001f), Tooltip("Height difference in local units at which a height-based density saturates to +/-1.")]
+        public float densityBand = 2f;
 
         [Tooltip("Base distance between density samples in local space.")]
         [Min(0.001f)]
@@ -230,28 +289,28 @@ namespace PiDev.WorldFlow.Terrain
     }
 
     [Serializable]
-    public class DualContouringSettings
+    public class DensityFieldSettings : VolumeFieldSettings
+    {
+        public override bool UseResident => resident && meshingMode != DensityFieldObject.MeshingMode.DualMarchingCubes;
+
+        [Min(0), Tooltip("Maximum RMS tangent-plane fit residual for an adaptive dual-grid leaf.")]
+        public float dualError = 0.02f;
+
+        [Tooltip("The algorithm used to extract geometry from the density field.")]
+        public DensityFieldObject.MeshingMode meshingMode = DensityFieldObject.MeshingMode.MarchingCubes;
+    }
+
+    [Serializable]
+    public class DualContouringSettings : VolumeFieldSettings
     {
         [Tooltip("The algorithm used to extract geometry from Hermite data.")]
         public DualContouringObject.MeshingMode meshingMode = DualContouringObject.MeshingMode.DualContouring;
 
-        [Tooltip("Maximum permitted geometric approximation error for adaptive meshing algorithms.")]
+        [Tooltip("Maximum RMS plane distance in terrain-local units for adaptive leaf collapse.")]
         [Min(0f)]
         public float maxGeometricError = 0.1f;
 
-        [Tooltip("Base distance between Hermite samples in local space.")]
-        [Min(0.001f)]
-        public float voxelSize = 1f;
-
-        [Tooltip("Distance from the meshing origin at which the first coarser LOD begins. Each subsequent LOD transition distance doubles.")]
-        [Min(0.001f)]
-        public float lodBaseDistance = 64f;
-
-        [Tooltip("Base chunk size in local space. Used for meshing.")]
-        [Min(0.001f)]
-        public float chunkSize = 32f;
-
-        [Tooltip("Offsets the chunking region when Meshing Origin Mode is Default.")]
-        public Vector3 chunkingOffset = Vector3.zero;
+        [Range(0,180), Tooltip("Use face normals when the face differs from the averaged Hermite normal by more than this angle. Zero gives flat shading, 180 gives smooth shading.")]
+        public float creaseAngle = 45f;
     }
 }

@@ -4,23 +4,15 @@ using UnityEngine;
 namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>Abstract layer that contributes Hermite surface constraints to Dual Contouring terrain.</summary>
-    public abstract class HermiteLayerBase : CanvasLayer
+    public abstract class HermiteLayerBase : VolumeFieldLayer
     {
         [Tooltip("Operation used to combine this layer's Hermite data with the accumulated surface.")]
         [HideInInspector]
         public DualContouringObject.LayerBlendMode blendMode = DualContouringObject.LayerBlendMode.Replace;
 
-        [Tooltip("Mode-dependent contribution of this Hermite layer to the accumulated surface.")]
-        [HideInInspector]
-        [Range(0f, 1f)]
-        public float alpha = 1f;
+        internal override int Operation => (int)blendMode;
 
-        [Tooltip("Smoothing width for smooth CSG modes.")]
-        [HideInInspector]
-        [Min(0f)]
-        public float smoothness = 0f;
-
-        [Tooltip("Nonnegative relative QEF contribution used by MergeConstraints.")]
+        [Tooltip("MergeConstraints adds planes with weight Alpha times Constraint Weight to cells crossed by the final surface. It does not create geometry by itself.")]
         [Min(0f)]
         public float constraintWeight = 1f;
     }

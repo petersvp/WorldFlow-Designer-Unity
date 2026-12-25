@@ -5,34 +5,36 @@ namespace PiDev.WorldFlow.Terrain
 {
     /// <summary>WorldFlow heightfield terrain and surface-detail object.</summary>
     /// <remarks>
-    /// GeometryClipmaps is the origin-relative, GPU-resident realtime rendering path. It must not read
-    /// generated geometry back to a Unity Mesh or MeshFilter for runtime drawing. MeshFilter/MeshCollider
-    /// output is a separate baked or edit-time path. A lower-quality CPU mesh may be generated at edit
-    /// time for a physics collider.
+    /// GeometryClipmaps is the primary origin-relative, GPU-resident realtime rendering path. Runtime
+    /// drawing must not read generated geometry back to a Unity Mesh or MeshFilter. GeometryClipmaps also
+    /// supports baked MeshFilter output for non-camera-bounded use. A lower-quality CPU mesh may be generated
+    /// at edit time for a physics collider. Every heightfield mode is chunk-based.
     /// </remarks>
-    public class HeightfieldObject : CanvasObject
+    public class HeightfieldObject : TerrainFieldObject
     {
         public enum MeshingMode
         {
             // Regular grid triangulation with predictable topology.
-            // Ideal for baking, dynamic heightfields, liquids and frequent regeneration.
+            // Supports baked MeshFilter output and dynamic GPU-resident output.
             UniformGrid,
 
-            // Hierarchical subdivision supporting artist-driven resolution and adaptive LOD.
-            // Suitable for baking, localized regeneration and dynamic rendering.
+            // Bottom-up GPU quadtree. Fan edges follow adjacent leaf corners, with every
+            // chunk boundary pinned to the base lattice for independent regeneration.
+            // Supports GPU-resident output and baked MeshFilter output.
             QuadTree,
 
             // Origin-relative nested grids with decreasing resolution. This is the intended GPU-resident
-            // realtime terrain rendering mode. Runtime drawing must not depend on GPU readback to MeshFilter.
-            // Ideal for infinite terrain and oceans. Edit-time physics may use a separate lower-quality CPU mesh.
+            // primary realtime terrain rendering mode. Runtime drawing must not depend on GPU readback to MeshFilter.
+            // Also supports baked MeshFilter output for non-camera-bounded terrain. Edit-time physics may use a
+            // separate lower-quality CPU mesh.
             GeometryClipmaps,
 
             // GPU-parallel adaptive triangle subdivision using concurrent binary trees.
-            // Suitable for optimized baking, adaptive LOD and dynamic indirect rendering.
+            // Supports baking and is optimized for GPU-resident indirect rendering.
             ConcurrentBinaryTrees,
 
             // SLOW! Adaptive irregular triangulation driven by geometric error.
-            // Ideal for optimized baking and infrequent regeneration, not dynamic remeshing.
+            // Baked MeshFilter output only due to algorithm complexity and cost.
             AdaptiveDelaunayTriangulation,
         }
 
@@ -62,11 +64,6 @@ namespace PiDev.WorldFlow.Terrain
             Difference,
         }
 
-        public TerrainCommonSettings commonSettings = new();
-
         public HeightfieldSettings heightfieldSettings = new();
-
-        [Tooltip("Terrain-object-local convex hull cutters and mask behavior for this heightfield.")]
-        public ClippingSettings clippingSettings = new();
     }
 }

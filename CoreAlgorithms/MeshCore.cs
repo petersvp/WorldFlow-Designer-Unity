@@ -589,9 +589,10 @@ namespace PiDev.WorldFlow
 
     /// <summary>Base class for serializable volume representations that expose convex hull point data to consumers.</summary>
     /// <remarks>
-    /// Hull vertices are stored in the owning volume source's local coordinate space. Consumers transform
-    /// them into the coordinate space required by their operation. Managed-reference serialization can be
-    /// considered when WorldFlow begins storing polymorphic volume representations in serialized fields.
+    /// Volume data has no transform of its own. Hull vertices use the local coordinate space of the
+    /// GameObject whose component owns the data. Consumers apply that GameObject's full parent transform
+    /// chain when converting the points into another coordinate space. Managed-reference serialization can
+    /// be considered when WorldFlow begins storing polymorphic volume representations in serialized fields.
     /// </remarks>
     [Serializable]
     public abstract class VolumeBase : IVolume
@@ -600,7 +601,10 @@ namespace PiDev.WorldFlow
     }
 
     /// <summary>Basic serializable volume represented as a decomposition into convex point hulls.</summary>
-    /// <remarks>Use this representation for simple volume cutters and inside/outside clipping tools.</remarks>
+    /// <remarks>
+    /// Use this representation for simple volume cutters and inside/outside clipping tools. When held by a
+    /// Volume component on a child GameObject beneath a CanvasLayer, its points are local to that GameObject.
+    /// </remarks>
     [Serializable]
     public class BasicPointsVolume : VolumeBase
     {

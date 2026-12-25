@@ -1,0 +1,88 @@
+#pragma kernel FindCandidate
+
+#define LANES 64
+#include "HeightfieldVertex.hlsl"
+uint _HasBiomes;
+float _BiomeError;
+StructuredBuffer<Vertex> _Vertices;
+StructuredBuffer<uint3> _Faces;
+struct Candidate { uint index; float error; };
+RWStructuredBuffer<Candidate> _Candidates;
+uint _Row, _Base;
+float4 _Circle;
+groupshared float errors[LANES];
+groupshared uint winners[LANES];
+
+float CrossXZ(float2 a, float2 b) { return a.x*b.y - a.y*b.x; }
+
+// One group owns the raster search for one dirty face. Use actual XZ, including
+// shortened cells at finite domain edges. Ties go to the first lattice sample.
+[numthreads(LANES,1,1)]
+void FindCandidate(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint face = group.x;
+    uint3 f = _Faces[face];
+    uint3 x = (f - _Base) % _Row;
+    uint3 z = (f - _Base) / _Row;
+    uint left = min(x.x,min(x.y,x.z)), bottom = min(z.x,min(z.y,z.z));
+    uint width = max(x.x,max(x.y,x.z))-left+1;
+    uint height = max(z.x,max(z.y,z.z))-bottom+1;
+    float2 a = _Vertices[f.x].uv.xy;
+    float2 ab = _Vertices[f.y].uv.xy - a;
+    float2 ac = _Vertices[f.z].uv.xy - a;
+    float ha = _Vertices[f.x].position.y;
+    float hb = _Vertices[f.y].position.y;
+    float hc = _Vertices[f.z].position.y;
+    float area = CrossXZ(ac,ab);
+    float best = 0;
+    uint index = 0;
+    for (uint k=lane; k<width*height; k+=LANES)
+    {
+        uint i = _Base + (bottom+k/width)*_Row + left+k%width;
+        if (any(i == f)) continue;
+        float2 p = _Vertices[i].uv.xy;
+        float2 delta = p - _Circle.xy;
+        if (_Circle.w > 0 && dot(delta,delta) > _Circle.z) continue;
+        float u = CrossXZ(ac,p-a), v = CrossXZ(p-a,ab);
+        if (u < 0 || v < 0 || u+v > area || area <= 0) continue;
+        float error = abs(_Vertices[i].position.y - (ha + ((hb-ha)*u+(hc-ha)*v)/area));
+        if (_HasBiomes != 0)
+        {
+            Vertex a0 = _Vertices[f.x], b0 = _Vertices[f.y], c0 = _Vertices[f.z], v0 = _Vertices[i];
+            [loop] for (int key=0; key<16; ++key)
+            {
+                float predicted = (WeightOf(a0,key)*(area-u-v) + WeightOf(b0,key)*u + WeightOf(c0,key)*v)/area;
+                if (abs(predicted - WeightOf(v0,key)) > _BiomeError)
+                {
+                    error = asfloat(0x7f800000u);
+                    break;
+                }
+            }
+        }
+        if (error > best) { best = error; index = i; }
+    }
+    errors[lane] = best;
+    winners[lane] = index;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stepSize=LANES/2; stepSize>0; stepSize>>=1)
+    {
+        if (lane < stepSize)
+        {
+            uint other = lane + stepSize;
+            if (errors[other] > errors[lane] ||
+                (errors[other] == errors[lane] && winners[other] < winners[lane]))
+            {
+                errors[lane] = errors[other];
+                winners[lane] = winners[other];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0)
+    {
+        Candidate candidate;
+        candidate.index = winners[0];
+        candidate.error = errors[0];
+        _Candidates[face] = candidate;
+    }
+}

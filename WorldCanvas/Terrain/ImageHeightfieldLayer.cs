@@ -6,7 +6,7 @@ namespace PiDev.WorldFlow.Terrain
     public class ImageHeightfieldLayer : HeightfieldLayerBase
     {
         [Header("Image Settings")]
-        [Tooltip("Heightmap texture to sample heightfield data from.")]
+        [Tooltip("Linear 2D heightmap. Red maps to the world Y range of Image Bounds. Alpha multiplies layer influence. Projection uses world XZ at terrain-local Y zero. Outside the bounds the layer has no influence.")]
         public Texture heightmap;
         [Tooltip("Biome map texture to sample biome data from.")]
         public Texture biomeMap;

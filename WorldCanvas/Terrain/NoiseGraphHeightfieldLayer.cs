@@ -10,7 +10,9 @@ namespace PiDev.WorldFlow.Terrain
         [Header("Noise Graph Node")]
         [Tooltip("Noise graph node that generates the heightmap data.")]
         public NFLGraphNodeResult heightMap;
+        [Tooltip("Multiply terrain-local XZ by this frequency before adding Data Offset XZ and evaluating the graph in 2D.")]
         public float planeScale = 1f;
+        [Tooltip("Multiply the first output channel by this value to obtain terrain-local elevation.")]
         public float heightScale = 1f;
         public Vector3 dataOffset;
 

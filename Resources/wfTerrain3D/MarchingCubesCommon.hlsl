@@ -156,14 +156,7 @@ uint MixColor(uint first, uint second, float t)
 }
 
 // Edge endpoints are interpolated at density zero; the same fraction weights attributes.
-float EdgeFraction(float firstDensity, float secondDensity)
-{
-    float denominator = secondDensity - firstDensity;
-    float safeDenominator = abs(denominator) > MC_SURFACE_EPSILON ? denominator : MC_SURFACE_EPSILON;
-    // A marching-cubes edge normally straddles zero; keep a defined midpoint for degenerate input.
-    return abs(denominator) > MC_SURFACE_EPSILON
-        ? saturate(-firstDensity / safeDenominator) : 0.5;
-}
+#include "MarchingCubesInterpolation.hlsl"
 
 Vertex Crossing(int3 origin, uint edge, Voxel corners[MC_CORNER_COUNT],
     float3 cornerNormals[MC_CORNER_COUNT], out BoundarySample boundarySample)

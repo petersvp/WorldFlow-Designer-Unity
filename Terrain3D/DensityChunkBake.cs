@@ -1,0 +1,161 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace PiDev.WorldFlow.Terrain
+{
+    internal partial class TerrainMesher
+    {
+        readonly bool chunkBake;
+        readonly List<DensityChunk> bakeJobs = new();
+        readonly List<BoundsInt> nodeRegions = new();
+        readonly List<BoundsInt> touchedSamples = new();
+        int[] previousLods;
+        int previousMode, previousSide;
+        float previousError, previousCrease;
+        Vector3Int previousFirst;
+        MeshingVertexChannels previousChannels;
+        public bool FullChunkBake { get; private set; }
+
+        void DirtySamples(Bounds region, out Vector3Int low, out Vector3Int high)
+        {
+            // Include the gradient halo and round out fractional lattice locations.
+            low = Vector3Int.Max(-Vector3Int.one,
+                Vector3Int.FloorToInt((region.min-fieldMin)/voxel)-Vector3Int.one);
+            high = Vector3Int.Min(grid+Vector3Int.one,
+                Vector3Int.CeilToInt((region.max-fieldMin)/voxel)+Vector3Int.one);
+        }
+
+        bool PlanChunkBake(TerrainFieldObject owner, List<Bounds> dirty)
+        {
+            int algorithm = contour != null ? (int)contour.meshingMode : (int)densityMode;
+            float error = contour != null ? contour.maxGeometricError : ((DensityFieldSettings)owner.VolumeSettings).dualError;
+            float crease = contour != null ? contour.creaseAngle : 0;
+            var channels = Channels(owner.commonSettings);
+            bool local = dirty != null && previousLods != null && previousLods.Length == lods.Length &&
+                previousFirst == firstVoxel && previousMode == algorithm && previousSide == n &&
+                previousError == error && previousCrease == crease && previousChannels == channels;
+            if (local)
+                for (int i=0; i<lods.Length; ++i)
+                    if (previousLods[i] != lods[i]) { local = false; break; }
+            FullChunkBake = !local;
+            if (!local)
+            {
+                if (previousLods == null || previousLods.Length != lods.Length) previousLods = new int[lods.Length];
+                Array.Copy(lods,previousLods,lods.Length);
+                previousFirst = firstVoxel;
+                previousMode = algorithm;
+                previousSide = n;
+                previousError = error;
+                previousCrease = crease;
+                previousChannels = channels;
+            }
+            touchedSamples.Clear();
+            if (local)
+            {
+                foreach (var region in dirty)
+                {
+                    DirtySamples(region,out var low,out var high);
+                    if (low.x <= high.x && low.y <= high.y && low.z <= high.z)
+                        touchedSamples.Add(new BoundsInt(low,high-low+Vector3Int.one));
+                }
+            }
+
+            // Dual and Hermite cells span chunk boundaries. Positive-side owners
+            // also consult the leaf immediately before their minimum corner.
+            bool incident = Dual || contour != null;
+            cellJobs = 0;
+            for (int i=0; i<densityChunks.Count; ++i)
+            {
+                var block = densityChunks[i];
+                if (local && !Touches(block.start,incident)) continue;
+                var job = block;
+                job.first = cellJobs;
+                job.output = baking ? bakeJobs.Count : i;
+                bakeJobs.Add(job);
+                cellJobs = checked(cellJobs+job.count);
+            }
+
+            // Octree nodes never collapse across base chunks. Rebuild only trees
+            // touching the changed samples; adjacent owners reuse the cached trees.
+            if (local && incident && bakeJobs.Count > 0)
+            {
+                for (int z=0; z<counts.z; z++)
+                for (int y=0; y<counts.y; y++)
+                for (int x=0; x<counts.x; x++)
+                {
+                    var start = new Vector3Int(x,y,z)*n;
+                    if (Touches(start,false)) nodeRegions.Add(new BoundsInt(start,Vector3Int.one*n));
+                }
+            }
+            return local;
+        }
+
+        bool Touches(Vector3Int start, bool incident)
+        {
+            // Each incident octant has its own LOD, including edge and corner neighbors.
+            const int octants = 8;
+            for (int bits=0; bits<(incident ? octants : 1); ++bits)
+            {
+                var prior = new Vector3Int(bits&1,(bits>>1)&1,bits>>2);
+                var key = start/n-prior;
+                if (key.x < 0 || key.y < 0 || key.z < 0) continue;
+                int span = 1 << Math.Max(0,lods[ChunkIndex(key)]);
+                var low = start-prior*span;
+                var high = start+(Vector3Int.one-prior)*n;
+                foreach (var samplesChanged in touchedSamples)
+                {
+                    var min = samplesChanged.min;
+                    var max = samplesChanged.max;
+                    if (min.x <= high.x && min.y <= high.y && min.z <= high.z &&
+                        max.x > low.x && max.y > low.y && max.z > low.z) return true;
+                }
+            }
+            return false;
+        }
+
+        void RunNodes(int kernel, int step = 1)
+        {
+            foreach (var r in nodeRegions)
+            {
+                SetTriple("_NodeMin",r.min);
+                SetTriple("_NodeSize",r.size/step);
+                Run(kernel,Volume(r.size/step));
+            }
+        }
+
+        Vector3Int ChunkKey(int i) => (firstVoxel+bakeJobs[i].start)/n;
+
+        // Count and emit are batched. One readback covers the dirty ranges in
+        // descriptor order. CPU clipping and submesh assignment stay per chunk.
+        public void ReadChunks(TerrainCommonSettings settings, Action<Vector3Int,Mesh> assign)
+        {
+            if (!densityOutput)
+            {
+                ReadHeightChunks(settings,assign);
+                return;
+            }
+            var stream = new Vertex[vertexCount];
+            if (vertexCount > 0) vertices.GetData(stream,0,0,vertexCount);
+            int first = 0;
+            for (int i=0; i<bakeJobs.Count; ++i)
+            {
+                int count = checked((int)countsReadback[i].vertexCountPerInstance);
+                var key = ChunkKey(i);
+                if (count == 0)
+                {
+                    assign(key,null);
+                    continue;
+                }
+                var data = new Vertex[count];
+                Array.Copy(stream,first,data,0,count);
+                first += count;
+                var triangles = new int[count];
+                for (int j=0; j<count; ++j) triangles[j] = j;
+                var mesh = BuildMesh(settings,data,triangles);
+                mesh.name = $"C({key.x},{key.y},{key.z})";
+                assign(key,mesh);
+            }
+        }
+    }
+}

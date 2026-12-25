@@ -1,0 +1,58 @@
+#pragma kernel InitField
+#pragma kernel ImageField
+#pragma kernel GraphField
+#pragma kernel GraphPalette
+#pragma kernel PaintField
+#pragma kernel FitNodes
+#pragma kernel DualPoints
+#pragma kernel ClearOutput
+#pragma kernel ClearResident
+#pragma kernel AllocateResident
+#pragma kernel Count
+#pragma kernel Prefix
+#pragma kernel Emit
+#pragma kernel HermiteCells
+#pragma kernel MergeHermite
+#pragma kernel CollapseHermite
+#pragma kernel ContourVertices
+#pragma kernel CountContour WF_CONTOUR_COUNT
+#pragma kernel EmitContour
+
+#include "Packages/com.pidev.worldflow/Resources/wfNoiseFlow/NoiseFlowRegisterInterpreter.hlsl"
+#include "Packages/com.pidev.worldflow/Resources/wfTerrain3D/MarchingCubesInterpolation.hlsl"
+#include "HeightfieldVertex.hlsl"
+#include "TerrainPalette.hlsl"
+
+#define THREADS 64
+struct Field
+{
+    float4 pointValue; // xyz in base lattice units relative to first chunk, w signed density
+    float4 weights, ids;
+};
+RWStructuredBuffer<Field> _Values;
+uint _First, _Count;
+int3 _Grid, _RegionMin, _RegionSize;
+int3 _NodeMin, _NodeSize;
+float3 _MinPosition, _Origin;
+float _Voxel, _Band;
+uint _DualPass, _FixedWeights;
+int _ChunkSide;
+
+uint Index3(int3 p, int3 size) { return p.x + size.x*(p.y + size.y*p.z); }
+int3 Coord3(uint i, uint3 size) { return int3(i%size.x,(i/size.x)%size.y,i/(size.x*size.y)); }
+uint Address(int3 p) { return Index3(p+1,_Grid+3); }
+int3 NodePosition(uint id, int stepSize) { return _NodeMin + Coord3(_First+id,_NodeSize)*stepSize; }
+int3 Corner(uint id) { return int3(id&1,(id>>1)&1,(id>>2)&1); }
+float3 Local(float3 grid) { return _MinPosition + grid*_Voxel; }
+float Value(int3 p) { return _Values[Address(p)].pointValue.w; }
+float3 Gradient(int3 p)
+{
+    p = clamp(p,0,_Grid);
+    int3 x = int3(1,0,0), y = x.zxy, z = x.yzx;
+    return 0.5*float3(Value(p+x)-Value(p-x),Value(p+y)-Value(p-y),Value(p+z)-Value(p-z));
+}
+
+#include "DensityField.hlsl"
+#include "DualMarchingCubes.hlsl"
+#include "DensityExtraction.hlsl"
+#include "DualContouring.hlsl"
