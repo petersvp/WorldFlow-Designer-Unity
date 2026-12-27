@@ -1,9 +1,10 @@
 // Schaefer-Warren dual grid. Fit tangent planes to the *graph* of density in
 // (x,y,z,f), including non-crossing cells. These are not Hermite surface QEFs.
 StructuredBuffer<int> _Lods;
+int3 _LodMin, _LodSize;
 RWStructuredBuffer<float4> _Features;
 RWStructuredBuffer<uint> _Links;
-RWStructuredBuffer<Field> _DualValues;
+RWStructuredBuffer<uint> _DualValues;
 RWStructuredBuffer<float3> _DualNormals;
 int _Size, _MaxSide;
 float _DualError;
@@ -20,7 +21,7 @@ void FitNodes(uint id : SV_DispatchThreadID)
     int3 p = NodePosition(id,_Size);
     if (_Size > 1)
     {
-        int lod = _Lods[Index3(p/_ChunkSide,_Grid/_ChunkSide)];
+        int lod = _Lods[Index3(p/_ChunkSide-_LodMin,_LodSize)];
         if (_Size > (1 << max(0,lod))) return;
         int child = _Size/2;
         for (uint k=0; k<8; ++k)
@@ -84,7 +85,7 @@ void DualPoints(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
     uint index = FieldIndex(id);
-    int3 p = Coord3(index,_Grid+3)-1;
+    int3 p = _StorageMin+Coord3(index,_StorageSize+3)-1;
     uint leaf = index;
     float3 q = clamp(float3(p)+0.5,0,float3(_Grid));
     if (all(p>=0) && all(p<_Grid))
@@ -103,7 +104,10 @@ void DualPoints(uint id : SV_DispatchThreadID)
     _Links[index] = leaf;
     Field f = (Field)0;
     f.pointValue.xyz = leaf == index ? q : float3(-2,-2,-2);
-    _DualValues[index] = f;
+    uint posIndex = index*_FieldWords+_AttributeWords;
+    _DualValues[posIndex] = asuint(f.pointValue.x);
+    _DualValues[posIndex+1] = asuint(f.pointValue.y);
+    _DualValues[posIndex+2] = asuint(f.pointValue.z);
     if (leaf != index) return;
     int3 low = floor(q);
     float3 t = frac(q), gradient = 0;

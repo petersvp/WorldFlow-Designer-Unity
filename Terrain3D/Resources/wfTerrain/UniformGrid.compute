@@ -2,7 +2,10 @@
 #pragma kernel RestoreField
 #pragma kernel BlendNoise
 #pragma kernel BlendImage
+#pragma kernel SculptHeight
+#pragma kernel SculptSurface
 #pragma kernel NoiseBiome
+#pragma kernel NoiseTags
 #pragma kernel ImageBiome
 #pragma kernel ClearSlots
 #pragma kernel CountSlots
@@ -13,15 +16,14 @@
 #pragma kernel ResetAdaptive
 #pragma kernel ReduceQuad
 #pragma kernel MarkQuad
-#pragma kernel QuadDispatch
 #pragma kernel EmitQuad
 #pragma kernel ClearBits
 #pragma kernel ReduceDiamonds
 #pragma kernel UpdateBits
 #pragma kernel CountBits
 #pragma kernel SumTree
-#pragma kernel TreeDispatch
 #pragma kernel EmitBinary
+#pragma kernel EmitBinaryBake
 #include "Packages/com.pidev.worldflow/Resources/wfNoiseFlow/NoiseFlowRegisterInterpreter.hlsl"
 
 #define GRID_THREADS 64
@@ -50,12 +52,21 @@ float _Spacing;
 float4 _Footprint; // min XZ, max XZ
 float4 _Circle; // center XZ, squared radius, enabled
 float3 _Origin;
-float4x4 _TerrainToWorld;
+float4x4 _TerrainToImage;
 float4 _ImageRect;
 float2 _ImageY;
 Texture2D<float4> _Image;
+// Project along terrain Y onto the image center plane for both height and biome coverage.
+float2 ImageUV(float2 p, out float baseY)
+{
+    float3 q = mul(_TerrainToImage, float4(p.x, 0, p.y, 1)).xyz;
+    baseY = q.y;
+    float t = (_ImageY.x + 0.5 * _ImageY.y - q.y) / _TerrainToImage._m11;
+    return (q.xz + t * _TerrainToImage._m01_m21 - _ImageRect.xy) / _ImageRect.zw;
+}
+
 SamplerState sampler_linear_clamp;
-uint _Node, _Blend;
+uint _Node, _Blend, _TagChannel;
 float3 _Offset;
 float _Frequency, _Amplitude, _Alpha, _Smoothness;
 
@@ -137,6 +148,8 @@ void BlendNoise(uint id : SV_DispatchThreadID)
     Compose(address, h * _Amplitude, 1);
 }
 
+uint _ImageAlpha;
+float _Elevation;
 [numthreads(GRID_THREADS,1,1)]
 void BlendImage(uint id : SV_DispatchThreadID)
 {
@@ -145,13 +158,14 @@ void BlendImage(uint id : SV_DispatchThreadID)
     if (!Locate(id, address, chunk, local)) return;
     float2 p = GridXZ((chunk.start + local) * chunk.scale);
     [branch] if (Cached(chunk,local)) return;
-    float3 world = mul(_TerrainToWorld, float4(p.x, 0, p.y, 1)).xyz;
-    float2 uv = (world.xz - _ImageRect.xy) / _ImageRect.zw;
+    float baseY;
+    float2 uv = ImageUV(p, baseY);
     if (any(uv < 0) || any(uv > 1)) return;
     float4 texel = _Image.SampleLevel(sampler_linear_clamp, uv, 0);
-    float worldY = _ImageY.x + texel.r * _ImageY.y;
-    Compose(address, (worldY - world.y) / _TerrainToWorld._m11, texel.a);
+    float imageY = _ImageY.x + (_ImageAlpha != 0 ? texel.a : texel.r) * _ImageY.y + _Elevation;
+    Compose(address, (imageY - baseY) / _TerrainToImage._m11, _ImageAlpha != 0 ? 1 : texel.a);
 }
+
 
 float3 Surface(uint i, int2 grid, int scale, int stride)
 {
@@ -208,9 +222,9 @@ void BuildVertices(uint id : SV_DispatchThreadID)
     float dx = surface.y, dz = surface.z;
     Vertex v;
     v.position = float4(float3(p.x, surface.x, p.y) - _Origin, 1);
-    v.normal = float4(normalize(float3(-dx, 1, -dz)), 0);
+    v.normal = float4(normalize(float3(-dx, 1, -dz)), 1);
     v.tangent = float4(normalize(float3(1, dx, 0)), -1);
-    v.uv = float4(p, 0, 0);
+    v.uv = float4(p, 1, 1);
     v.weights = float4(1,0,0,0);
     v.ids = float4(0,1,2,3);
     _Vertices[chunk.vertexBase + local.y * (chunk.cells.x + 1) + local.x] = v;
@@ -253,10 +267,61 @@ float4 _LayerIds;
 uint _RedBlend, _FixedWeights;
 
 #include "TerrainPalette.hlsl"
+#include "TerrainBrush.hlsl"
+
+[numthreads(GRID_THREADS,1,1)]
+void SculptHeight(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint address; Chunk c; int2 p;
+    if (!Locate(id,address,c,p) || Cached(c,p)) return;
+    float2 xz = GridXZ((c.start+p)*c.scale);
+    float2 edit=SampleSculpt(float3(xz.x,0,xz.y),false,false).shape;
+    float h=_Heights[address];
+    // Replace preserves the accumulated raise delta and absolute set coverage.
+    if (_Blend==0) _Heights[address]=h+_Alpha*(edit.x-h*edit.y);
+    else if (edit.x!=0 || edit.y>0)
+    {
+        float coverage=edit.y>0 ? edit.y : 1;
+        Compose(address,edit.x/coverage,coverage);
+    }
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void SculptSurface(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint address; Chunk c; int2 p;
+    if (!Locate(id,address,c,p) || any(p<0) || any(p>int2(c.cells))) return;
+    uint index = VertexAt(c,p);
+    Vertex v = _Vertices[index];
+    float3 tint = float3(v.uv.zw,v.normal.w);
+    SculptResult edit=SampleSculpt(float3(v.uv.x,0,v.uv.y),false,true);
+    ApplySurface(v,tint,edit);
+    v.uv.zw = tint.xy;
+    v.normal.w = tint.z;
+    _Vertices[index] = v;
+}
+
 void ComposeBiome(uint index, Vertex v, float4 map, float coverage)
 {
     BlendPalette(v, map, coverage, _LayerIds, _RedBlend, _FixedWeights, _Alpha);
     _Vertices[index] = v;
+}
+
+[numthreads(GRID_THREADS,1,1)]
+void NoiseTags(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint address; Chunk c; int2 p;
+    if (!Locate(id,address,c,p)) return;
+    if (any(p<0) || any(p>int2(c.cells))) return;
+    uint index=VertexAt(c,p);
+    Vertex v=_Vertices[index];
+    float3 domain=float3(v.uv.xy*_Frequency,0)+_Offset.xzy;
+    float4 value=EvaluateRegisterProgram(_Node,domain,2,id);
+    v.position.w=round(saturate(value[_TagChannel])*255);
+    _Vertices[index]=v;
 }
 
 [numthreads(GRID_THREADS,1,1)]
@@ -281,8 +346,8 @@ void ImageBiome(uint id : SV_DispatchThreadID)
     if (any(p < 0) || any(p > int2(c.cells))) return;
     uint index = VertexAt(c,p);
     Vertex v = _Vertices[index];
-    float3 world = mul(_TerrainToWorld, float4(v.uv.x,0,v.uv.y,1)).xyz;
-    float2 uv = (world.xz - _ImageRect.xy) / _ImageRect.zw;
+    float baseY;
+    float2 uv = ImageUV(v.uv.xy, baseY);
     if (any(uv < 0) || any(uv > 1)) return;
     ComposeBiome(index, v, _BiomeImage.SampleLevel(sampler_linear_clamp,uv,0),
         _Image.SampleLevel(sampler_linear_clamp,uv,0).a);

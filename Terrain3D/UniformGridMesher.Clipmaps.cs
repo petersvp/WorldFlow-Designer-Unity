@@ -6,6 +6,27 @@ namespace PiDev.WorldFlow.Terrain
 {
     internal partial class TerrainMesher
     {
+        // Keep concentric rings crack-free. A detail request widens the entire
+        // corresponding ring instead of inserting isolated finer cells.
+        int ClipmapDetailRadius(int radius,Vector2Int snap,float step,Vector2 anchor,int lod)
+        {
+            var center=anchor+(Vector2)snap*step;
+            int width=heightLodMap.width,height=heightLodMap.height;
+            float dx=lodRect.z/width,dz=lodRect.w/height;
+            for (int y=0;y<height;y++)
+            for (int x=0;x<width;x++)
+            {
+                float detail=Mathf.Clamp01(heightLodMap.GetPixel(x,y).r);
+                int level=Mathf.RoundToInt((1-detail)*lod);
+                if (level>=lod) continue;
+                float u=Mathf.Abs(lodRect.x+(x+.5f)*dx-center.x)+dx*.5f;
+                float v=Mathf.Abs(lodRect.y+(y+.5f)*dz-center.y)+dz*.5f;
+                const int snapPadding=2;
+                radius=Math.Max(radius,Mathf.CeilToInt(Mathf.Max(u,v)/(step*(1<<level)))+snapPadding);
+            }
+            return radius;
+        }
+
         // Keep both axes and squared CBT node offsets addressable in signed 32-bit buffers.
         const int MaxLevels = 14;
 

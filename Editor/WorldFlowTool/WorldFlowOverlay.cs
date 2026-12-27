@@ -4,6 +4,7 @@ using UnityEditor.Overlays;
 using System.Collections.Generic;
 using UnityEngine;
 using PiDev.WorldFlow.Core;
+using PiDev.WorldFlow.Terrain;
 using PiDev.WorldFlow;
 
 namespace PiDev.WorldFlow.Editor
@@ -100,6 +101,22 @@ namespace PiDev.WorldFlow.Editor
                 DrawObjectLayerFactory(canvasObject, buttonStyle);
                 GUILayout.Space(CoreFactorySpacerWidth);
                 DrawCoreObjectsFactory(buttonStyle);
+                if (canvasObject is PiDev.WorldFlow.TileVox.TileVoxObject tiles &&
+                    ToolbarButton("wfSurface","Bake","Bake TileVox chunks",buttonStyle,ContentType.Text))
+                    TerrainBakeQueue.QueueTiles(tiles);
+                if (canvasObject is TerrainFieldObject sculptOwner && !sculptOwner.IsLocked() &&
+                    ToolbarButton("wfSurface","Sculpt","Activate the brush and show WorldFlow Subtool",buttonStyle,ContentType.Text))
+                    TerrainSculpt.StartSculpt(sculptOwner);
+                if (canvasObject is HeightfieldObject height && TerrainLivePreview.Supported(height) &&
+                    ToolbarButton("wfSurface",TerrainLivePreview.Active(height) ? "Stop Live" : "Live",
+                        "Preview resident geometry in the active Scene View",buttonStyle,ContentType.Text))
+                    TerrainLivePreview.Toggle(height);
+                // Temporary terrain mesher diagnostics.
+                if (canvasObject is TerrainFieldObject terrain &&
+                    ToolbarButton("wfSurface", "Bake", "Bake terrain chunks and log CPU and GPU calls", buttonStyle, ContentType.Text))
+                {
+                    terrain.BakeWithDiagnostics(null);
+                }
             }
             EditorGUILayout.EndHorizontal();
         }

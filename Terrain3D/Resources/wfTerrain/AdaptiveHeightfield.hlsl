@@ -1,6 +1,6 @@
 RWStructuredBuffer<uint> _State, _Leaves, _Tree;
-RWByteAddressBuffer _Dispatch, _Draw;
-uint _Jobs, _Samples, _MaxGroups, _Quad, _Size, _Side;
+RWByteAddressBuffer _Draw;
+uint _Jobs, _Samples, _Quad, _Size, _Side;
 uint _Depth, _Level, _Columns, _Words, _PerJob;
 float _Distance, _Error;
 float _BiomeError;
@@ -20,9 +20,16 @@ bool InsideRadius(Chunk c, uint2 p)
     float2 v = GridXZ(c.start + int2(p)) - _Circle.xy;
     return dot(v, v) <= _Circle.z;
 }
+Texture2D<float4> _LodMap;
+uint _LodLevels;
+float4 _LodRect;
 bool FarEnough(Chunk c, uint2 p, uint size)
 {
-    float2 v = GridXZ(c.start + int2(p)) - _Origin.xz;
+    float2 xz = GridXZ(c.start + int2(p));
+    float2 uv = (xz-_LodRect.xy)/_LodRect.zw;
+    float detail = saturate(_LodMap.SampleLevel(sampler_linear_clamp,uv,0).r);
+    if (size > (1u << (uint)round((1-detail)*_LodLevels))) return false;
+    float2 v = xz - _Origin.xz;
     float threshold = _Distance * size * 0.5;
     return dot(v, v) >= threshold * threshold;
 }
@@ -32,7 +39,7 @@ void ResetAdaptive(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
     uint i = _First + id;
-    if (i == 0) _Dispatch.Store(0, 0);
+    if (i == 0) _Leaves[0] = 0;
     if (i < _Jobs)
     {
         Chunk c = _Chunks[i];
@@ -51,12 +58,6 @@ void OutputTriangle(Chunk c, uint2 a, uint2 b, uint2 d)
     _Indices[dst] = VertexAt(c, a);
     _Indices[dst+1] = VertexAt(c, b);
     _Indices[dst+2] = VertexAt(c, d);
-}
-
-void SetDispatch(uint count)
-{
-    uint groups = (count + GRID_THREADS - 1) / GRID_THREADS;
-    _Dispatch.Store3(0, uint3(min(groups, _MaxGroups), (groups + _MaxGroups - 1) / _MaxGroups, 1));
 }
 
 // Quadtree. A square replaces its four children only if all four exist. A failed
@@ -114,6 +115,7 @@ void MarkQuad(uint id : SV_DispatchThreadID)
     if (!Locate(id, i, c, p)) return;
     if (any(p < 0) || any(uint2(p) >= c.cells)) return;
     uint size = _State[i];
+    if (size == 0 || size > _Side) return;
     for (uint s=size*2; s<=_Side; s*=2)
     {
         uint2 delta = uint2(p) & (s-1);
@@ -123,16 +125,8 @@ void MarkQuad(uint id : SV_DispatchThreadID)
         !InsideRadius(c,p+uint2(0,size)) || !InsideRadius(c,p+uint2(size,0))) return;
     Corner(i); Corner(i+size); Corner(i+size*_Pitch); Corner(i+size*(_Pitch+1));
     uint dst;
-    _Dispatch.InterlockedAdd(0, 1, dst);
+    InterlockedAdd(_Leaves[0], 1u, dst);
     _Leaves[dst+1] = i;
-}
-
-[numthreads(1,1,1)]
-void QuadDispatch(uint id : SV_DispatchThreadID)
-{
-    uint n = _Dispatch.Load(0);
-    _Leaves[0] = n;
-    SetDispatch(n);
 }
 
 // Walk every marked corner on an edge. This supports arbitrary neighbor level gaps.
@@ -153,9 +147,10 @@ void FanEdge(Chunk c, uint job, int2 center, int2 start, int2 axis, int size)
 }
 
 [numthreads(GRID_THREADS,1,1)]
-void EmitQuad(uint3 id : SV_DispatchThreadID)
+void EmitQuad(uint id : SV_DispatchThreadID)
 {
-    uint rank = id.x + id.y * _MaxGroups * GRID_THREADS;
+    if (id >= _Count) return;
+    uint rank = _First + id;
     if (rank >= _Leaves[0]) return;
     uint i = _Leaves[rank+1], job = i/_TileArea, k = i%_TileArea;
     Chunk c = _Chunks[job];
@@ -295,16 +290,22 @@ void SumTree(uint id : SV_DispatchThreadID)
     _Tree[i] = _Tree[2*i] + _Tree[2*i+1];
 }
 
-[numthreads(1,1,1)]
-void TreeDispatch(uint id : SV_DispatchThreadID)
+[numthreads(GRID_THREADS,1,1)]
+void EmitBinaryBake(uint id : SV_DispatchThreadID)
 {
-    SetDispatch(_Tree[1]);
+    if (id >= _Count) return;
+    uint ordinal = _First+id;
+    if ((_Leaves[ordinal>>5] & (1u<<(ordinal&31))) == 0) return;
+    uint job, span;
+    Bisector t = Decode(ordinal,job,span);
+    OutputTriangle(_Chunks[job],t.a,t.b,t.c);
 }
 
 [numthreads(GRID_THREADS,1,1)]
-void EmitBinary(uint3 id : SV_DispatchThreadID)
+void EmitBinary(uint id : SV_DispatchThreadID)
 {
-    uint rank = id.x + id.y * _MaxGroups * GRID_THREADS;
+    if (id >= _Count) return;
+    uint rank = _First + id;
     if (rank >= _Tree[1]) return;
     uint node = 1;
     [loop] while (node < _Words)
@@ -315,6 +316,7 @@ void EmitBinary(uint3 id : SV_DispatchThreadID)
     }
     uint word = node - _Words;
     uint bits = _Leaves[word];
+    if (rank >= countbits(bits)) return;
     [loop] while (rank > 0) { bits &= bits-1; rank--; }
     uint job, span;
     Bisector t = Decode(word*32 + firstbitlow(bits),job,span);

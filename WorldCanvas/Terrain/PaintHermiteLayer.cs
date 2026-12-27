@@ -5,6 +5,7 @@ namespace PiDev.WorldFlow.Terrain
     /// <summary>Stores direct edits to Hermite terrain data.</summary>
     public class PaintHermiteLayer : HermiteLayerBase
     {
+        [HideInInspector] public SculptVolume paint=new();
         public VolumeSculptData edits = new();
 
         /// <summary>Paint signed lattice samples. MergeConstraints uses crossings between
@@ -12,6 +13,6 @@ namespace PiDev.WorldFlow.Terrain
         public void SetVoxel(Vector3Int voxel, float density, float influence = 1) =>
             edits.SetVoxel(voxel,density,influence);
 
-        void OnValidate() => edits?.Invalidate();
+        void OnValidate() { edits?.Invalidate(); paint.Invalidate(); }
     }
 }

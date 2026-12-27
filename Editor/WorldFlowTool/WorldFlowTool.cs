@@ -17,14 +17,14 @@ namespace PiDev.WorldFlow.Editor
 
         public override void OnWillBeDeactivated()
         {
-            //Debug.Log("Tool Will Be Deactivated");
+            TerrainSculpt.Release();
         }
 
         public override void OnToolGUI(EditorWindow window)
         {
             if (window is not SceneView sceneView) return;
 
-            // Future Scene View functionality.
+            TerrainSculpt.SceneGUI(sceneView);
         }
     }
 }

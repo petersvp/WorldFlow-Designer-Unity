@@ -7,9 +7,10 @@ namespace PiDev.WorldFlow.Terrain
     {
         // Only the MeshFilter path needs physical cut edges. A triangle inside one convex hull
         // is final. Pass only its outside fragments to subsequent hulls so overlaps emit once.
-        void ClipBake(ref Vertex[] data, ref int[] triangles, int used, List<int> clippedSlots)
+        void ClipBake(ref Vertex[] data, ref int[] triangles, int used, List<int> clippedSlots, bool cutHeight,bool edgeTags)
         {
             const int Triangle = 3;
+            const int heightHull = -1, cameraHull = -2;
             Vertex[] grid = data;
             var cuts = new List<Vertex>();
             Vertex Get(int index) => index < grid.Length ? grid[index] : cuts[index - grid.Length];
@@ -33,6 +34,14 @@ namespace PiDev.WorldFlow.Terrain
                 pending.Add(triangles[i]);
                 pending.Add(triangles[i + 1]);
                 pending.Add(triangles[i + 2]);
+                if (cutHeight)
+                {
+                    CutPlane(heightHull,0);
+                    CutPlane(heightHull,1);
+                }
+                if (restrictView)
+                    for (int plane=0;plane<viewPlanes.Length && pending.Count>0;plane++)
+                        CutPlane(cameraHull,plane);
                 for (int h = 0; h < mask.Count && pending.Count > 0; h++)
                 {
                     remainder.Clear();
@@ -40,7 +49,7 @@ namespace PiDev.WorldFlow.Terrain
                         Split(h, pending[j], pending[j + 1], pending[j + 2]);
                     (pending, remainder) = (remainder, pending);
                 }
-                if (!mask.Inclusive) result.AddRange(pending);
+                if (mask.Count == 0 || !mask.Inclusive) result.AddRange(pending);
                 // Resident clipping discards fragments after slot selection. Every baked
                 // fragment inherits its original triangle's slot for the same result.
                 if (clippedSlots != null && clippedSlots.Count * Triangle < result.Count)
@@ -63,6 +72,40 @@ namespace PiDev.WorldFlow.Terrain
             data = new Vertex[count];
             for (int i = 0; i < remap.Length; i++)
                 if (remap[i] != 0) data[remap[i] - 1] = Get(i);
+
+            // XZ is bounded by GridXZ during sampling. Intersect the two
+            // remaining faces before applying the independent cutter union.
+            void CutPlane(int hull,int plane)
+            {
+                remainder.Clear();
+                float Distance(int index)
+                {
+                    Vector3 p=TerrainPosition(index);
+                    if (hull==cameraHull) return -viewPlanes[plane].GetDistanceToPoint(priorityMatrix.MultiplyPoint3x4(p));
+                    return plane==0 ? bounds.min.y-p.y : p.y-bounds.max.y;
+                }
+                for (int j=0; j<pending.Count; j+=Triangle)
+                {
+                    inside.Clear();
+                    int from = pending[j+Triangle-1];
+                    float start = Distance(from);
+                    for (int k=0; k<Triangle; ++k)
+                    {
+                        int to = pending[j+k];
+                        float end = Distance(to);
+                        if ((start < 0 && end > 0) || (start > 0 && end < 0))
+                        {
+                            inside.Add(start < 0 ? Cut(hull,plane,from,to,start,end)
+                                : Cut(hull,plane,to,from,end,start));
+                        }
+                        if (end <= 0) inside.Add(to);
+                        from = to;
+                        start = end;
+                    }
+                    Fan(inside,remainder);
+                }
+                (pending,remainder) = (remainder,pending);
+            }
 
             void Split(int h, int a, int b, int c)
             {
@@ -163,6 +206,8 @@ namespace PiDev.WorldFlow.Terrain
                     tangent = Vector4.LerpUnclamped(x.tangent, y.tangent, t),
                     uv = Vector4.LerpUnclamped(x.uv, y.uv, t)
                 };
+                if (hull == heightHull) cut.position.y = (plane == 0 ? bounds.min.y : bounds.max.y)-origin.y;
+                if (edgeTags) cut.position.w=t<=.5f ? x.position.w : y.position.w;
                 InterpolateBiome(ref cut, x, y, t);
                 cuts.Add(cut);
                 intersections.Add(key, index);

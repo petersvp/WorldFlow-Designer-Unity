@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using PiDev.WorldFlow.Core;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -41,8 +42,8 @@ namespace PiDev.WorldFlow.Terrain
 
         readonly List<Chunk> chunks = new();
         readonly List<Chunk> work = new();
-        public int RebuiltCount => densityOutput ? densityRebuilt : work.Count;
-        public int ChunkCount => densityOutput ? densityChunks.Count : chunks.Count;
+        public int RebuiltCount => densityOutput ? densityRebuilt : chunkBake ? scheduled : work.Count;
+        public int ChunkCount => densityOutput ? densityChunkCount : chunks.Count;
         Mode mode;
         int halo, levels, ringRadius, morphWidth;
         Vector2Int snapped;
@@ -51,13 +52,15 @@ namespace PiDev.WorldFlow.Terrain
         float errorLimit, lodDistance, biomeError;
         MeshingMaterialMode materialMode;
         int materialCount;
-        bool hasBiomes;
+        bool hasBiomes, tagged;
         readonly List<HeightfieldLayerBase> layers = new();
         readonly TerrainClipMask mask = new();
         ComputeBuffer descriptors, heights, vertices, indices;
         ComputeShader shader;
         int clear, image, noise, buildVertices, buildIndices, restoreField, imageBiome, noiseBiome;
         readonly bool baking;
+        public bool scenePreview;
+        const long TerrainGpuBudget=1L<<30;
         public TerrainMesher(bool baking = false, bool chunkBake = false)
         {
             this.baking = baking;
@@ -82,19 +85,33 @@ namespace PiDev.WorldFlow.Terrain
             buffer = new ComputeBuffer(count, stride);
         }
 
+        Dictionary<int,string> kernelNames;
+
+        int ResolveKernel(string name)
+        {
+            int kernel = shader.FindKernel(name);
+#if UNITY_EDITOR
+            if (chunkBake && (kernel < 0 || !shader.IsSupported(kernel)))
+                throw new InvalidOperationException($"Terrain bake stopped. {shader.name} kernel {name} is unavailable. Check shader errors.");
+            if (chunkBake) (kernelNames ??= new())[kernel] = name;
+#endif
+            return kernel;
+        }
+
         void Prepare()
         {
             if (shader != null) return;
             shader = Resources.Load<ComputeShader>("wfTerrain/UniformGrid");
             if (shader == null) throw new InvalidOperationException("Missing wfTerrain/UniformGrid compute shader.");
-            clear = shader.FindKernel("ClearField");
-            restoreField = shader.FindKernel("RestoreField");
-            imageBiome = shader.FindKernel("ImageBiome");
-            noiseBiome = shader.FindKernel("NoiseBiome");
-            image = shader.FindKernel("BlendImage");
-            noise = shader.FindKernel("BlendNoise");
-            buildVertices = shader.FindKernel("BuildVertices");
-            buildIndices = shader.FindKernel("BuildIndices");
+            OwnBakeShader();
+            clear = ResolveKernel("ClearField");
+            restoreField = ResolveKernel("RestoreField");
+            imageBiome = ResolveKernel("ImageBiome");
+            noiseBiome = ResolveKernel("NoiseBiome");
+            image = ResolveKernel("BlendImage");
+            noise = ResolveKernel("BlendNoise");
+            buildVertices = ResolveKernel("BuildVertices");
+            buildIndices = ResolveKernel("BuildIndices");
         }
 
         static int NextBoundary(int cell, float ratio)
@@ -122,8 +139,11 @@ namespace PiDev.WorldFlow.Terrain
                             left = ring.xMin, bottom = ring.yMin, right = ring.xMax, top = ring.yMax,
                             vertexBase = vertexCount, indexBase = indexCount
                         });
+                        if (chunkBake) continue;
                         vertexCount += (cells.x + 1) * (cells.y + 1);
                         indexCount += cells.x * cells.y * IndicesPerCell;
+                        if (scenePreview && (long)vertexCount*VertexStride+(long)indexCount*sizeof(int)>TerrainGpuBudget)
+                            throw new InvalidOperationException("Live terrain exceeds the preview budget. Using chunk bakes.");
                     }
                 }
             }
@@ -135,8 +155,14 @@ namespace PiDev.WorldFlow.Terrain
             vertexCount = indexCount = 0;
             if (mode == Mode.GeometryClipmaps) AddRings(grid, ratio);
             else AddRegion(grid, ratio, 1, default);
+            if (chunkBake) return;
+            AllocateHeight(chunks);
+        }
+
+        void AllocateHeight(List<Chunk> patches)
+        {
             int width = 0, depth = 0;
-            foreach (var chunk in chunks)
+            foreach (var chunk in patches)
             {
                 width = Math.Max(width, chunk.cells.x);
                 depth = Math.Max(depth, chunk.cells.y);
@@ -145,8 +171,11 @@ namespace PiDev.WorldFlow.Terrain
             {
                 int pitch = width + 2 * halo + 1;
                 int tileArea = pitch * (depth + 2 * halo + 1);
-                sampleCount = tileArea * chunks.Count;
-                Reserve(ref descriptors, chunks.Count, ChunkStride);
+                sampleCount = tileArea * patches.Count;
+                if (scenePreview && (long)sampleCount*sizeof(float)*2+(long)vertexCount*VertexStride+
+                    (long)indexCount*sizeof(int)>TerrainGpuBudget)
+                    throw new InvalidOperationException("Live terrain exceeds the preview budget. Using chunk bakes.");
+                Reserve(ref descriptors, patches.Count, ChunkStride);
                 Reserve(ref heights, sampleCount, sizeof(float));
                 Reserve(ref vertices, vertexCount, VertexStride);
                 if (mode != Mode.AdaptiveDelaunayTriangulation)
@@ -166,7 +195,7 @@ namespace PiDev.WorldFlow.Terrain
                 int count = Math.Min(limit, sampleCount - first);
                 shader.SetInt("_First", first);
                 shader.SetInt("_Count", count);
-                shader.Dispatch(kernel, (count + Threads - 1) / Threads, 1, 1);
+                Submit(shader, kernel, (count + Threads - 1) / Threads);
                 first += count;
             }
         }
@@ -190,12 +219,14 @@ namespace PiDev.WorldFlow.Terrain
                     break;
                 }
             }
+            if (chunkBake) return;
             sampleCount = checked(fieldArea * work.Count);
             if (work.Count > 0 && !restoreSamples) descriptors.SetData(work);
         }
 
         public void Generate(TerrainFieldObject target, Vector3 localOrigin, List<Bounds> dirty, bool scroll = false)
         {
+            completed = scheduled = 0;
             if (target.VolumeSettings != null)
             {
                 GenerateDensity(target, localOrigin, dirty);
@@ -223,29 +254,41 @@ namespace PiDev.WorldFlow.Terrain
             Vector3 center = quad ? settings.terrainBounds.center : sphere ? settings.sphereCenter : origin;
             float radius = sphere ? settings.sphereRadius : owner.commonSettings.meshGenerationRadius;
             Vector3 extent = quad ? settings.terrainBounds.extents : Vector3.one * radius;
-            if (!(step > 0 && settings.chunkSize > 0 && extent.x > 0 && extent.z > 0))
+            if (!(step > 0 && settings.chunkSize > 0 && extent.x > 0 && extent.z > 0 && extent.y > 0))
                 throw new ArgumentException("UniformGrid needs positive spacing, chunk size and footprint.");
             Vector2 low = new(center.x - extent.x, center.z - extent.z);
             Vector2 high = new(center.x + extent.x, center.z + extent.z);
             var first = Vector2Int.FloorToInt((low - anchor) / step);
             var last = Vector2Int.CeilToInt((high - anchor) / step);
             var grid = new RectInt(first, last - first);
-            if (grid.width <= 0 || grid.height <= 0 || (settings.meshingMode != Mode.GeometryClipmaps &&
+            if (grid.width <= 0 || grid.height <= 0 || (!chunkBake && settings.meshingMode != Mode.GeometryClipmaps &&
                 (long)grid.width * grid.height > int.MaxValue / IndicesPerCell))
                 throw new ArgumentException("UniformGrid footprint exceeds the addressable cell range.");
             Vector4 circle = quad ? Vector4.zero : new Vector4(center.x, center.z, radius * radius, 1);
             float ratio = settings.chunkSize / step;
+            Subdivision = 1;
+            if (chunkBake)
+            {
+                while (ratio > HeightTileSide) { ratio *= 0.5f; Subdivision *= 2; }
+            }
             Prepare();
             bool clipmap = settings.meshingMode == Mode.GeometryClipmaps;
-            int lod = settings.meshingMode == Mode.UniformGrid || settings.meshingMode == Mode.AdaptiveDelaunayTriangulation
+            heightLodMap = settings.lodMap;
+            var mapBox = new Bounds(settings.terrainBounds.center,settings.terrainBounds.extents*2);
+            lodRect = new Vector4(mapBox.min.x,mapBox.min.z,Mathf.Max(step,mapBox.size.x),Mathf.Max(step,mapBox.size.z));
+            shader.SetVector("_LodRect",lodRect);
+            int lod = settings.meshingMode == Mode.UniformGrid
                 ? 0 : owner.commonSettings.maxLOD;
             if (lod < 0 || lod > MaxLevels)
                 throw new ArgumentOutOfRangeException(nameof(owner.commonSettings.maxLOD), $"Heightfield LOD must be 0–{MaxLevels}.");
             var snap = Vector2Int.FloorToInt((new Vector2(origin.x, origin.z) - anchor) / (step * 2)) * 2;
-            bool changed = !topologyValid || !grid.Equals(previousGrid) || ratio != previousChunkRatio ||
+            int radiusSamples = settings.clipmapHalfExtent;
+            if (clipmap && lod>0 && heightLodMap!=null && heightLodMap.isReadable)
+                radiusSamples = ClipmapDetailRadius(radiusSamples,snap,step,anchor,lod);
+            bool changed = !topologyValid || !grid.Equals(previousGrid) || ratio != previousChunkRatio || (restrictView && dirty == null) ||
                 mode != settings.meshingMode || levels != lod ||
-                (clipmap && (snapped != snap || ringRadius != settings.clipmapHalfExtent));
-            if (scroll && clipmap && mode == Mode.GeometryClipmaps && topologyValid && levels == lod &&
+                (clipmap && (snapped != snap || ringRadius != radiusSamples));
+            if (!chunkBake && scroll && clipmap && mode == Mode.GeometryClipmaps && topologyValid && levels == lod &&
                 step == previousSpacing && ratio == previousChunkRatio && anchor.Equals(previousAnchor) &&
                 previousMatrix.Equals(owner.transform.localToWorldMatrix) && previousDomain == settings.domainType &&
                 (!quad || previousFootprint.Equals(new Vector4(low.x, low.y, high.x, high.y))) &&
@@ -261,13 +304,14 @@ namespace PiDev.WorldFlow.Terrain
             mode = settings.meshingMode;
             levels = lod;
             snapped = snap;
-            ringRadius = settings.clipmapHalfExtent;
+            ringRadius = radiusSamples;
             halo = clipmap && levels > 0 ? MorphHalo : NormalHalo;
             Vector4 footprint = new(low.x, low.y, high.x, high.y);
             bool topology = changed || !circle.Equals(previousCircle) || step != previousSpacing ||
                 !anchor.Equals(previousAnchor) || !footprint.Equals(previousFootprint);
             var common = owner.commonSettings;
-            if (topology || mask.Changed || moved || !previousMatrix.Equals(owner.transform.localToWorldMatrix) ||
+            if (topology || mask.Changed || (moved && !(quad && mode==Mode.UniformGrid)) || (quad && (bounds.center.y != center.y || bounds.extents.y != extent.y)) ||
+                !previousMatrix.Equals(owner.transform.localToWorldMatrix) ||
                 previousChannels != Channels(common) ||
                 materialMode != common.materialMode || materialCount != common.materials.Count ||
                 biomeError != settings.maxBiomeError ||
@@ -290,9 +334,27 @@ namespace PiDev.WorldFlow.Terrain
                 Layout(grid, ratio);
             }
             Schedule(dirty, anchor, step);
+            scheduled = work.Count;
             if (restoreSamples) MapStrips(ratio);
             bounds = new Bounds(center, extent * 2);
             if (work.Count == 0) return;
+            if (chunkBake)
+            {
+                previousGrid = grid;
+                previousChunkRatio = ratio;
+                previousCircle = circle;
+                previousSpacing = step;
+                previousAnchor = anchor;
+                topologyValid = true;
+                heightOwner = owner;
+                return;
+            }
+            DispatchHeight(owner,topology,grid,ratio,step,anchor,footprint,circle);
+        }
+
+        void DispatchHeight(HeightfieldObject owner,bool topology,RectInt grid,float ratio,float step,
+            Vector2 anchor,Vector4 footprint,Vector4 circle)
+        {
             shader.SetInt("_Halo", halo);
             shader.SetInt("_Coarsest", 1 << levels);
             // Leave the inner edge of every hollow ring at native spacing, even when
@@ -319,16 +381,92 @@ namespace PiDev.WorldFlow.Terrain
                 previousAnchor = anchor;
                 topologyValid = true;
             }
-            Evaluate(owner);
+            // Restrict paint uploads to this dispatch, including the derivative halo.
+            var lo=new Vector2(float.PositiveInfinity,float.PositiveInfinity);
+            var hi=new Vector2(float.NegativeInfinity,float.NegativeInfinity);
+            foreach (var c in work)
+            {
+                float spacing=step*c.scale;
+                lo=Vector2.Min(lo,anchor+(Vector2)(c.start-Vector2Int.one*halo)*spacing);
+                hi=Vector2.Max(hi,anchor+(Vector2)(c.start+c.cells+Vector2Int.one*halo)*spacing);
+            }
+            if (circle.w<=0)
+            {
+                Vector2 minXZ=new(footprint.x,footprint.y),maxXZ=new(footprint.z,footprint.w);
+                lo=Vector2.Max(minXZ,Vector2.Min(maxXZ,lo));
+                hi=Vector2.Max(minXZ,Vector2.Min(maxXZ,hi));
+            }
+            var paintRegion=new Bounds();
+            paintRegion.SetMinMax(new Vector3(lo.x,0,lo.y),new Vector3(hi.x,0,hi.y));
+            Evaluate(owner,paintRegion);
             shader.SetBuffer(buildVertices, "_Vertices", vertices);
             Dispatch(buildVertices);
             EvaluateBiomes(owner);
+            paintedTint = false;
+            for (int i=layers.Count-1;i>=0;--i)
+            {
+                if (layers[i] is not HeightfieldPaintLayer paintLayer || !paintLayer.isActiveAndEnabled ||
+                    !paintLayer.isEnabled || paintLayer.alpha<=0 || paintLayer.GetComponentInParent<CanvasObject>()!=owner) continue;
+                shader.SetFloat("_Alpha",paintLayer.alpha);
+                ApplyPaint(paintLayer.paint,owner.transform,paintLayer.transform,true,region:paintRegion);
+            }
+            tagged=false;
+            if (baking)
+            {
+                foreach (var layer in layers)
+                {
+                    if (layer is not NoiseGraphHeightfieldLayer g || g.tagChannel==TerrainTagChannel.None ||
+                        !g.isActiveAndEnabled || !g.isEnabled || g.alpha<=0 || g.GetComponentInParent<CanvasObject>()!=owner) continue;
+                    int k=ResolveKernel("NoiseTags");
+                    int batch=g.heightMap.BindSamples(shader,k,Math.Min(sampleCount,MaxDispatch),out int node);
+                    shader.SetBuffer(k,"_Vertices",vertices);
+                    shader.SetInt("_TagChannel",(int)g.tagChannel);
+                    shader.SetInt("_Node",node);
+                    shader.SetFloat("_Frequency",g.planeScale*g.heightMap.Graph.scale);
+                    shader.SetVector("_Offset",g.dataOffset);
+                    Dispatch(k,batch);
+                    tagged=true;
+                    break;
+                }
+            }
             if (Adaptive) BuildAdaptive();
             if (materialMode == MeshingMaterialMode.MaterialSlots && !baking && mode != Mode.AdaptiveDelaunayTriangulation)
                 PartitionSlots();
         }
 
-        void Evaluate(HeightfieldObject owner)
+        public List<(ComputeShader program, string kernel, int groups, double ms)> dispatchTimes;
+
+        void Submit(ComputeShader program, int kernel, int groups, string kernelName = null)
+        {
+            const double millisecondsPerSecond = 1000;
+            long start = dispatchTimes != null ? Stopwatch.GetTimestamp() : 0;
+            program.Dispatch(kernel, groups, 1, 1);
+            if (dispatchTimes == null) return;
+            double ms = (Stopwatch.GetTimestamp() - start) * millisecondsPerSecond / Stopwatch.Frequency;
+            const int MaxRecordedCalls = 128;
+            if (streamDensity || dispatchTimes.Count >= MaxRecordedCalls)
+            {
+                ++BatchDispatchCount;
+                BatchSubmitMs += ms;
+                return;
+            }
+            dispatchTimes.Add((program, kernelName ?? kernelNames[kernel], groups, ms));
+        }
+
+        void SetImageProjection(Transform terrain, Transform layer, Bounds box, bool heightfield)
+        {
+            Matrix4x4 projection = layer.worldToLocalMatrix * terrain.localToWorldMatrix;
+            Vector3 normal = projection.GetRow(1);
+            const float minVerticalAlignment = 1e-5f;
+            if (projection.determinant == 0 || (heightfield &&
+                Mathf.Abs(projection.m11) <= minVerticalAlignment * normal.magnitude))
+                throw new ArgumentException($"Check scale and image orientation on {layer.name}.");
+            shader.SetMatrix("_TerrainToImage", projection);
+            shader.SetVector("_ImageRect", new Vector4(box.min.x, box.min.z, box.size.x, box.size.z));
+            shader.SetVector("_ImageY", new Vector4(box.min.y, box.size.y));
+        }
+
+        void Evaluate(HeightfieldObject owner,Bounds paintRegion)
         {
             if (restoreSamples)
             {
@@ -337,8 +475,6 @@ namespace PiDev.WorldFlow.Terrain
             }
             else Dispatch(clear);
             owner.GetComponentsInChildren(false, layers);
-            var matrix = owner.transform.localToWorldMatrix;
-            shader.SetMatrix("_TerrainToWorld", matrix);
             for (int i = layers.Count - 1; i >= 0; --i)
             {
                 var layer = layers[i];
@@ -352,20 +488,25 @@ namespace PiDev.WorldFlow.Terrain
                     if (graph.heightMap == null) throw new ArgumentException($"Assign a noise result on {layer.name}.");
                     int batch = graph.heightMap.BindSamples(shader, noise, Math.Min(sampleCount, MaxDispatch), out int node);
                     shader.SetInt("_Node", node);
-                    shader.SetFloat("_Frequency", graph.planeScale);
+                    shader.SetFloat("_Frequency", graph.planeScale * graph.heightMap.Graph.scale);
                     shader.SetFloat("_Amplitude", graph.heightScale);
                     shader.SetVector("_Offset", graph.dataOffset);
                     Dispatch(noise, batch);
                 }
+                else if (layer is HeightfieldPaintLayer paintLayer)
+                {
+                    ApplyPaint(paintLayer.paint,owner.transform,layer.transform,false,region:paintRegion);
+                }
                 else if (layer is ImageHeightfieldLayer map)
                 {
+                    shader.SetInt("_ImageAlpha",map.channel == ImageHeightfieldLayer.Channel.Alpha ? 1 : 0);
+                    shader.SetFloat("_Elevation",map.elevation);
                     var box = map.imageBounds;
                     if (map.heightmap == null || map.heightmap.dimension != TextureDimension.Tex2D ||
-                        box.size.x <= 0 || box.size.z <= 0 || Mathf.Approximately(matrix.m11, 0))
-                        throw new ArgumentException($"Check 2D heightmap, world XZ bounds and vertical axis on {layer.name}.");
+                        box.size.x <= 0 || box.size.z <= 0)
+                        throw new ArgumentException($"Check 2D heightmap, local XZ bounds on {layer.name}.");
                     shader.SetTexture(image, "_Image", map.heightmap);
-                    shader.SetVector("_ImageRect", new Vector4(box.min.x, box.min.z, box.size.x, box.size.z));
-                    shader.SetVector("_ImageY", new Vector4(box.min.y, box.size.y));
+                    SetImageProjection(owner.transform, map.transform, box, true);
                     Dispatch(image);
                 }
                 else throw new NotSupportedException($"Unsupported heightfield layer on {layer.name}.");
@@ -419,6 +560,8 @@ namespace PiDev.WorldFlow.Terrain
                 properties.SetBuffer("_WfVertices", vertices);
                 properties.SetBuffer("_WfIndices", Slots && !densityOutput ? slotIndices : indices);
                 properties.SetFloat("_WfOriginY", origin.y);
+                properties.SetVector("_WfHeightLimits", !densityOutput && previousDomain == Domain.Quad
+                    ? new Vector4(bounds.min.y,bounds.max.y,1,0) : Vector4.zero);
                 properties.SetInteger("_WfVolume", densityOutput ? 1 : 0);
                 properties.SetInteger("_WfPageVertices", densityOutput ? PageVertices : 1);
                 mask.Bind(group.material, properties);
@@ -427,7 +570,7 @@ namespace PiDev.WorldFlow.Terrain
             }
         }
 
-        public void Draw(TerrainFieldObject owner)
+        public void Draw(TerrainFieldObject owner,Camera camera=null)
         {
             if (indexCount == 0) return;
             Matrix4x4 matrix = owner.transform.localToWorldMatrix;
@@ -435,7 +578,7 @@ namespace PiDev.WorldFlow.Terrain
             var normalMatrix = owner.transform.worldToLocalMatrix.transpose;
             Vector3 e = bounds.extents;
             // Noise amplitudes aren't bounded by the footprint. Reserve a conservative vertical span.
-            if (owner is HeightfieldObject heightfield)
+            if (owner is HeightfieldObject heightfield && previousDomain != Domain.Quad)
                 e.y = Mathf.Max(e.y, heightfield.heightfieldSettings.residentVerticalExtent);
             Vector3 worldExtent = Vector3.zero;
             for (int axis = 0; axis < 3; axis++)
@@ -449,6 +592,7 @@ namespace PiDev.WorldFlow.Terrain
                 group.block.SetMatrix("_WfNormalMatrix", normalMatrix);
                 var parameters = new RenderParams(group.material)
                 {
+                    camera = camera,
                     layer = owner.gameObject.layer,
                     worldBounds = new Bounds(matrix.MultiplyPoint3x4(bounds.center), worldExtent * 2),
                     matProps = group.block,
@@ -465,6 +609,12 @@ namespace PiDev.WorldFlow.Terrain
         /// <summary>CPU-facing output only. Caller owns the returned mesh.</summary>
         public Mesh ReadMesh(TerrainCommonSettings settings)
         {
+            if (densityOutput && streamDensity && bakeJobs.Count > 0)
+            {
+                var combined = new List<Vertex>();
+                Finish(RunDensityBatches(null,combined));
+                return BuildTriangleStream(settings,combined.ToArray());
+            }
             if (indexCount == 0) return new Mesh { name = "Empty Terrain" };
             var data = new Vertex[vertexCount];
             vertices.GetData(data, 0, 0, vertexCount);
@@ -472,9 +622,10 @@ namespace PiDev.WorldFlow.Terrain
             return BuildMesh(settings, data, triangles);
         }
 
-        Mesh BuildMesh(TerrainCommonSettings settings, Vertex[] data, int[] triangles)
+        // Shared by synchronous exports and the editor worker. Only managed data
+        // and the resolved clipping planes are accessed during this step.
+        int PrepareSurface(ref Vertex[] data,ref int[] triangles,bool preserveGrid,bool edgeTags,out List<int> clippedSlots)
         {
-            var channels = Channels(settings);
             int used = 0;
             const int triangleSize = 3;
             for (int i = 0; i < triangles.Length; i += triangleSize)
@@ -491,15 +642,25 @@ namespace PiDev.WorldFlow.Terrain
                 if (used != i) Array.Copy(triangles, i, triangles, used, triangleSize);
                 used += triangleSize;
             }
-            List<int> clippedSlots = null;
-            if (mask.Count > 0)
+            clippedSlots = null;
+            bool cutHeight = false;
+            if (!densityOutput && previousDomain == Domain.Quad)
+            {
+                float min = bounds.min.y, max = bounds.max.y;
+                foreach (var vertex in data)
+                {
+                    float y = vertex.position.y + origin.y;
+                    if (y < min || y > max) { cutHeight = true; break; }
+                }
+            }
+            if (restrictView || mask.Count > 0 || cutHeight)
             {
                 if (Slots) clippedSlots = new();
-                ClipBake(ref data, ref triangles, used, clippedSlots);
+                ClipBake(ref data, ref triangles, used, clippedSlots,cutHeight,edgeTags);
                 used = triangles.Length;
             }
-            if (used == 0) return new Mesh { name = "Empty Terrain" };
-            if (mask.Count == 0 && mode != Mode.UniformGrid)
+            if (used == 0) return 0;
+            if (!restrictView && !preserveGrid && mask.Count == 0 && !cutHeight && mode != Mode.UniformGrid)
             {
                 // Discard unreferenced samples after adaptive simplification. Compact in
                 // ascending order so source entries are never overwritten before use.
@@ -515,17 +676,25 @@ namespace PiDev.WorldFlow.Terrain
                 for (int i = 0; i < used; i++) triangles[i] = remap[triangles[i]];
                 Array.Resize(ref data, count);
             }
+            return used;
+        }
+
+        Mesh BuildMesh(TerrainCommonSettings settings, Vertex[] data, int[] triangles)
+        {
+            var channels = Channels(settings);
+            int used=PrepareSurface(ref data,ref triangles,fixedSurface,tagged,out var clippedSlots);
+            if (used==0) return new Mesh { name = "Empty Terrain" };
             int outputCount = data.Length;
             var positions = new Vector3[outputCount];
             var normals = (channels & MeshingVertexChannels.Normal) != 0 ? new Vector3[outputCount] : null;
             var tangents = (channels & MeshingVertexChannels.Tangent) != 0 ? new Vector4[outputCount] : null;
-            var colors = (channels & MeshingVertexChannels.Color) != 0 ? new Color32[outputCount] : null;
+            var colors = paintedTint || densityOutput || (channels & MeshingVertexChannels.Color) != 0 ? new Color32[outputCount] : null;
             for (int i = 0; i < outputCount; i++)
             {
                 positions[i] = (Vector3)data[i].position + origin;
                 if (normals != null) normals[i] = data[i].normal;
                 if (tangents != null) tangents[i] = data[i].tangent;
-                if (colors != null) colors[i] = Color.white;
+                if (colors != null) colors[i] = new Color(data[i].uv.z,data[i].uv.w,data[i].normal.w);
             }
             var mesh = new Mesh { name = contour != null ? contour.meshingMode.ToString() :
                 densityOutput ? densityMode.ToString() : mode.ToString(), indexFormat = IndexFormat.UInt32 };
@@ -546,16 +715,29 @@ namespace PiDev.WorldFlow.Terrain
                             data[i].ids : Vector4.zero;
                 mesh.SetUVs(channel, uv);
             }
+            if (tagged)
+            {
+                const int tagChannel=3;
+                for (int i=0;i<outputCount;i++)
+                {
+                    int packed=(int)data[i].position.w;
+                    uv[i]=new Vector4(packed&255,packed>>8,0,0);
+                }
+                mesh.SetUVs(tagChannel,uv);
+            }
             SetSubmeshes(mesh, data, triangles, used, clippedSlots);
             return mesh;
         }
 
         public void Dispose()
         {
+            ReleaseBakeShader();
             mask.Dispose();
             ReleaseDensity();
             ReleaseAdaptive();
             descriptors?.Dispose();
+            brushTable?.Dispose();
+            brushBuffer?.Dispose();
             heights?.Dispose();
             previousField?.Dispose();
             vertices?.Dispose();

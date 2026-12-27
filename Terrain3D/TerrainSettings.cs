@@ -2,10 +2,14 @@ using System;
 using System.Collections.Generic;
 using PiDev.WorldFlow;
 using PiDev.WorldFlow.Core;
+using PiDev.TileVox.Meshing;
 using UnityEngine;
 
 namespace PiDev.WorldFlow.Terrain
 {
+    // Optional normalized graph channel. Baked TEXCOORD3 stores byte values as floats.
+    public enum TerrainTagChannel { None, Green, Blue, Alpha }
+
     public enum MeshingOriginMode
     {
         // Uses the default origin defined by the terrain representation.
@@ -190,7 +194,7 @@ namespace PiDev.WorldFlow.Terrain
         [Tooltip("If true, the underlying terrain representation may change frequently at runtime.")]
         public bool terrainIsRuntimeDynamic;
 
-        [Tooltip("OnAwake requests generation on enable. EveryFrame rebuilds resident modes or rebakes density each frame. Adaptive Delaunay requires OnAwake or an explicit request. None and Manual permit explicit requests only.")]
+        [Tooltip("OnAwake requests generation on enable. EveryFrame rebuilds resident modes or rebakes density each frame. Adaptive Delaunay requires OnAwake or an explicit request. With Runtime Dynamic enabled, changes to tracked inputs also request regeneration in None and Manual.")]
         public UpdateMode updateMode = UpdateMode.None;
     }
 
@@ -203,7 +207,7 @@ namespace PiDev.WorldFlow.Terrain
         [Tooltip("Selects the heightfield terrain coordination mode. Quad uses terrainBounds as its underlying footprint volume. Sphere uses sphereCenter and sphereRadius. Its Scene view visualization is a terrain-aligned cylinder. InfinitePlane is an unbounded terrain function whose generated region is limited by meshGenerationRadius around the selected meshing origin.")]
         public HeightfieldObject.HeightfieldDomainType domainType = HeightfieldObject.HeightfieldDomainType.Quad;
 
-        [Tooltip("Terrain-object-local bounding box volume, including its Y extent. When domainType is Quad, this volume defines the footprint under the hood and is intended to be read as a volume in the Scene view.")]
+        [Tooltip("Exact terrain-local clipping box for Quad terrain, including the minimum and maximum elevation.")]
         public Range3DF terrainBounds = new Range3DF(Vector3.zero, new Vector3(50f, 50f, 50f));
 
         [Tooltip("Terrain-object-local center. Used only when domainType is Sphere. This value is not derived from terrainBounds. Sphere mode is visualized as a terrain-aligned cylinder in the Scene view.")]
@@ -234,6 +238,9 @@ namespace PiDev.WorldFlow.Terrain
         [Min(0.001f), Tooltip("Distance in local XZ before QuadTree and ConcurrentBinaryTrees may coarsen. Each subsequent level doubles the distance.")]
         public float lodBaseDistance = 32f;
 
+        [Tooltip("XZ detail mask. White requests fine geometry, black permits distance LOD.")]
+        public Texture2D lodMap;
+
         [Min(4), Tooltip("Half-width of each snapped clipmap level in samples, rounded up to even. The last ring covers the remaining domain.")]
         public int clipmapHalfExtent = 64;
 
@@ -253,6 +260,27 @@ namespace PiDev.WorldFlow.Terrain
     [Serializable]
     public abstract class VolumeFieldSettings
     {
+        const float DefaultExtent = 32f;
+
+        [InspectorName("Local Bounds"), Tooltip("Exact terrain-local clipping box. Boundary chunks are cut at its faces. Mesh Generation Radius can further limit coverage.")]
+        public Bounds terrainBounds = new(Vector3.zero, Vector3.one * (2 * DefaultExtent));
+
+        [Tooltip("None blends weights. Fast votes per triangle. Exact cuts at equal interpolated material weights. Cubic projects connected voxel columns.")]
+        public TerrainBoundaryMode materialBoundaries;
+
+        [Tooltip("Apply boundary rules independently to layer tints. Exact intersects color regions with material regions during GPU extraction.")]
+        public TerrainBoundaryMode colorBoundaries;
+
+        internal bool TryGetWindow(float side, out Vector3Int first, out Vector3Int count)
+        {
+            first = count = default;
+            var size = terrainBounds.size;
+            if (side <= 0 || size.x <= 0 || size.y <= 0 || size.z <= 0) return false;
+            first = Vector3Int.FloorToInt((terrainBounds.min-chunkingOffset)/side);
+            count = Vector3Int.CeilToInt((terrainBounds.max-chunkingOffset)/side)-first;
+            return count.x > 0 && count.y > 0 && count.z > 0;
+        }
+
         [Tooltip("Enable indirect GPU rendering. Dual Marching Cubes stays baked pending hardware profiling.")]
         public bool resident;
         public virtual bool UseResident => resident;
@@ -260,14 +288,8 @@ namespace PiDev.WorldFlow.Terrain
         [Min(1), Tooltip("Shared GPU pool in triangles, rounded up to 16-triangle pages. Each nonempty chunk uses whole pages. Overflow hides the affected batch. Increase capacity and request a full rebuild.")]
         public int residentTriangleCapacity = 65536;
 
-        [Tooltip("First chunk relative to Chunking Offset, inclusive. Chunk (0,0,0) begins at that offset.")]
-        public Vector3Int firstChunk = new(-1,-1,-1);
-
-        [Tooltip("Finite chunk window. Generation radius additionally culls distant chunks. Chunk size must be an integer multiple of voxel size.")]
-        public Vector3Int chunkCounts = new(2,2,2);
-
-        [Tooltip("Readable linear XZ resolution map over the chunk window. Red 0 permits maxLOD, red 1 forces base resolution. Each chunk uses its highest requested detail.")]
-        public Texture2D resolutionMap;
+        [Tooltip("Readable linear XZ resolution map over Local Bounds. Red 0 permits maxLOD, red 1 forces base resolution. Each chunk uses its highest requested detail.")]
+        [InspectorName("LOD Map")] public Texture2D resolutionMap;
 
         [Min(0.0001f), Tooltip("Height difference in local units at which a height-based density saturates to +/-1.")]
         public float densityBand = 2f;
@@ -280,11 +302,11 @@ namespace PiDev.WorldFlow.Terrain
         [Min(0.001f)]
         public float lodBaseDistance = 64f;
 
-        [Tooltip("Base chunk size in local space. Used for meshing.")]
+        [Tooltip("Requested chunk size in local units. Meshing rounds to whole voxels, or the nearest power of two in octree modes. Voxel size stays exact.")]
         [Min(0.001f)]
         public float chunkSize = 32f;
 
-        [Tooltip("Offsets the chunking region when Meshing Origin Mode is Default.")]
+        [Tooltip("Terrain-local minimum corner of chunk (0,0,0).")]
         public Vector3 chunkingOffset = Vector3.zero;
     }
 

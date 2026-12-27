@@ -6,7 +6,10 @@ namespace PiDev.WorldFlow.Terrain
     public class ImageHeightfieldLayer : HeightfieldLayerBase
     {
         [Header("Image Settings")]
-        [Tooltip("Linear 2D heightmap. Red maps to the world Y range of Image Bounds. Alpha multiplies layer influence. Projection uses world XZ at terrain-local Y zero. Outside the bounds the layer has no influence.")]
+        [Range(-100,100)] public float elevation;
+        public Channel channel;
+        public enum Channel { Grayscale, Alpha }
+        [Tooltip("Linear 2D heightmap. Red maps to the layer-local Y range of Image Bounds. Alpha multiplies layer influence. Projection follows terrain Y onto the image center plane. Outside the bounds the layer has no influence.")]
         public Texture heightmap;
         [Tooltip("Biome map texture to sample biome data from.")]
         public Texture biomeMap;
@@ -14,7 +17,7 @@ namespace PiDev.WorldFlow.Terrain
         public bool dynamicHeightmap;
         [Tooltip("Whether the biome map should be updated dynamically.")]
         public bool dynamicBiomeMap;
-        [Tooltip("Bounds of the image in world space. The images will be projected within these bounds.")]
-        public Bounds imageBounds;
+        [Tooltip("Image bounds in layer-local space. Move, rotate or scale the layer to place the image.")]
+        public Bounds imageBounds = new(Vector3.zero,Vector3.one);
     }
 }

@@ -10,6 +10,7 @@ namespace PiDev.WorldFlow.Terrain
     /// <summary>Stores direct density-field painting edits.</summary>
     public class PaintDensityFieldLayer : DensityFieldLayerBase
     {
+        [HideInInspector] public SculptVolume paint=new();
         public VolumeSculptData edits = new();
         public void SetVoxel(Vector3Int voxel, float density, float influence = 1) =>
             edits.SetVoxel(voxel,density,influence);
@@ -32,6 +33,6 @@ namespace PiDev.WorldFlow.Terrain
             }
         }
 
-        void OnValidate() => edits?.Invalidate();
+        void OnValidate() { edits?.Invalidate(); paint.Invalidate(); }
     }
 }

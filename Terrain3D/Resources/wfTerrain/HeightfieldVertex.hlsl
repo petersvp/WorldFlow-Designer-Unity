@@ -13,9 +13,12 @@ float WeightOf(Vertex v, float id)
     return dot(v.weights, float4(v.ids == id));
 }
 
+float3 HeightTint(Vertex v) { return float3(v.uv.zw,v.normal.w); }
+
 float BiomeDeviation(Vertex a, Vertex b, Vertex actual, float t)
 {
-    float error = 0;
+    float3 tintError = abs(HeightTint(actual)-lerp(HeightTint(a),HeightTint(b),t));
+    float error = max(tintError.x,max(tintError.y,tintError.z));
     [unroll] for (int i=0; i<4; ++i)
     {
         float key = actual.ids[i];

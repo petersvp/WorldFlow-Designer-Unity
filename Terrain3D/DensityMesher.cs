@@ -4,13 +4,22 @@ using PiDev.WorldFlow.Core;
 using PiDev.WorldFlow.Noise.Graph;
 using UnityEngine;
 using UnityEngine.Rendering;
+using PiDev.TileVox.Meshing;
 using DensityMode = PiDev.WorldFlow.Terrain.DensityFieldObject.MeshingMode;
 
 namespace PiDev.WorldFlow.Terrain
 {
     internal partial class TerrainMesher
     {
-        const int FieldStride = 12 * sizeof(float);
+        const int FieldStride = sizeof(uint);
+        const int DensityWords = 1, TintWords = 2, PaletteWords = 7, PositionWords = 3;
+        int fieldWords;
+        ComputeBuffer columnValues;
+        TerrainBoundaryMode materialCuts, colorCuts;
+        bool ExactCuts => materialCuts == TerrainBoundaryMode.Exact || colorCuts == TerrainBoundaryMode.Exact;
+        bool CubicCuts => materialCuts == TerrainBoundaryMode.Cubic || colorCuts == TerrainBoundaryMode.Cubic;
+        bool BoundaryPass => materialCuts != TerrainBoundaryMode.None || colorCuts != TerrainBoundaryMode.None;
+        bool clipVolume;
         const int BlockStride = 12 * sizeof(int);
         const int MaxCaseIndices = 36;
         const int Triangle = 3;
@@ -22,9 +31,11 @@ namespace PiDev.WorldFlow.Terrain
         int previousCapacity, virtualPages;
         const int TrianglesPerPage = 16;
         const int PageVertices = Triangle * TrianglesPerPage;
-        const int PoolHeader = 2, RangeWords = 2;
+        const int PoolHeader = 3, RangeWords = 2, PageTableCopies = 2;
         Vector2[] paintData;
-        GraphicsBuffer.IndirectDrawArgs[] countsReadback;
+        // ClearOutput writes four uints per command through RWByteAddressBuffer.
+        const int CommandWords = 4;
+        uint[] countsReadback;
         bool fieldValid, checkingOverflow, overflowReported, disposed;
         float previousBand;
         Vector3Int previousSize;
@@ -34,6 +45,9 @@ namespace PiDev.WorldFlow.Terrain
         {
             disposed = true;
             field?.Dispose();
+            columnValues?.Dispose();
+            probeOrigins?.Dispose();
+            probes?.Dispose();
             dualField?.Dispose();
             features?.Dispose();
             links?.Dispose();
@@ -57,7 +71,12 @@ namespace PiDev.WorldFlow.Terrain
         // Filters compact selected chunks. Resident draws keep stable virtual ranges.
         void GenerateDensity(TerrainFieldObject owner, Vector3 localOrigin, List<Bounds> dirty)
         {
+            scheduled=completed=0;
             densityOutput = true;
+            batchOwner = null;
+            DensityBatchCount = NonemptyChunks = 0;
+            BatchDispatchCount = 0;
+            BatchSubmitMs = 0;
             var settings = owner.VolumeSettings;
             var common = owner.commonSettings;
             origin = localOrigin;
@@ -67,33 +86,48 @@ namespace PiDev.WorldFlow.Terrain
             indexCount = vertexCount = densityRebuilt = 0;
             if (!mask.Resolve(owner))
             {
+                if (dispatchTimes != null) Debug.LogWarning("Strict inclusive clipping has no valid volume. No terrain generated.",owner);
                 fieldValid = false;
                 densityChunks.Clear();
+                densityChunkCount = 0;
                 return;
             }
+            if (!bounds.Equals(settings.terrainBounds)) dirty = null;
+            if (materialCuts != settings.materialBoundaries || colorCuts != settings.colorBoundaries) dirty = null;
+            materialCuts = settings.materialBoundaries;
+            colorCuts = settings.colorBoundaries;
             PlanDensity(owner);
-            // LOD uses the requested origin. Persistent vertices need a stable
-            // coordinate system across partial updates even when the camera moves.
-            if (!baking || (chunkBake && contour != null)) origin = Vector3.zero;
-            if (cellJobs == 0) { fieldValid = false; return; }
+            if (densityChunkCount == 0)
+            {
+                streamDensity=deferred;
+                if (dispatchTimes != null) Debug.LogWarning($"All chunks in {bounds} are outside Mesh Generation Radius around {origin}.",owner);
+                fieldValid = false;
+                return;
+            }
             if (cellJobs > int.MaxValue / MaxCaseIndices)
                 throw new ArgumentException("Reduce the density chunk window to fit 32-bit triangle offsets.");
+            // LOD uses the requested origin. Clip and store in terrain-local space.
+            origin = Vector3.zero;
             if (shader == null) shader = Resources.Load<ComputeShader>("wfTerrain/Density");
             if (shader == null) throw new InvalidOperationException("Missing wfTerrain/Density.");
-            if (contour == null && cases == null)
+            OwnBakeShader();
+            shader.SetInt("_MaterialBoundaryMode",(int)materialCuts);
+            shader.SetInt("_ColorBoundaryMode",(int)colorCuts);
+            if ((contour == null || BoundaryPass) && cases == null)
             {
                 var table = TransvoxelTables.Get();
                 Reserve(ref cases,table.Length,sizeof(uint));
                 cases.SetData(table);
             }
-            Reserve(ref field,samples,FieldStride);
             SetTriple("_Grid",grid);
             shader.SetInt("_ChunkSide",n);
             shader.SetFloat("_Voxel",voxel);
             shader.SetFloat("_Band",settings.densityBand);
             shader.SetVector("_Origin",origin);
+            shader.SetInt("_ClipVolume",clipVolume ? 1 : 0);
+            shader.SetVector("_VolumeMin",bounds.min);
+            shader.SetVector("_VolumeMax",bounds.max);
             shader.SetVector("_MinPosition",fieldMin);
-            shader.SetMatrix("_TerrainToWorld",owner.transform.localToWorldMatrix);
             shader.SetInt("_FixedWeights",common.materialMode == MeshingMaterialMode.FixedChannelSplatting ||
                 common.materialMode == MeshingMaterialMode.SingleMaterial ? 1 : 0);
 
@@ -102,24 +136,23 @@ namespace PiDev.WorldFlow.Terrain
                 previousMatrix.Equals(owner.transform.localToWorldMatrix) && previousBand == settings.densityBand &&
                 materialMode == common.materialMode && materialCount == common.materials.Count;
             fieldValid = false;
-            if (chunkBake || !baking)
+            if (chunkBake || !baking || streamDensity)
             {
                 if (!baking && previousCapacity != settings.residentTriangleCapacity) partialUpdate = false;
-                int allJobs = cellJobs;
                 partialUpdate = PlanChunkBake(owner, partialUpdate ? dirty : null);
                 if (!baking)
                 {
                     previousCapacity = settings.residentTriangleCapacity;
-                    virtualPages = checked(allJobs*MaxCaseIndices/PageVertices + densityChunks.Count);
+                    // The second half allows edits to append mappings without
+                    // moving clean vertex data or reserving a pool per chunk.
+                    virtualPages = checked(((previousCapacity-1)/TrianglesPerPage+1)*PageTableCopies);
                     if (virtualPages > int.MaxValue/PageVertices)
                         throw new ArgumentException("Reduce the density window to fit indirect vertex addresses.");
                     if (partialUpdate) indexCount = vertexCount = previousCapacity*Triangle;
                 }
-                if (bakeJobs.Count == 0) { fieldValid = true; return; }
+                if (!deferred && bakeJobs.Count == 0) { fieldValid = true; return; }
             }
             var jobs = chunkBake || !baking ? bakeJobs : densityChunks;
-            Reserve(ref blocks,jobs.Count,BlockStride);
-            blocks.SetData(jobs);
             previousSize = grid;
             previousMin = fieldMin;
             previousSpacing = voxel;
@@ -139,7 +172,73 @@ namespace PiDev.WorldFlow.Terrain
                     layer.GetComponentInParent<CanvasObject>() != owner)
                     densityLayers.RemoveAt(i);
             }
+            int words = DensityWords;
+            tagged=false;
+            foreach (var layer in densityLayers)
+            {
+                var resolved = layer is PaintDensityFieldLayer paintLayer ? paintLayer.paint :
+                    layer is PaintHermiteLayer constraintLayer ? constraintLayer.paint : null;
+                if (resolved!=null)
+                {
+                    if (resolved.HasColor) words=Math.Max(words,TintWords);
+                    if (resolved.HasMaterials && materialMode!=MeshingMaterialMode.SingleMaterial) words=PaletteWords;
+                }
+                bool mapped = layer switch
+                {
+                    HeightmapDensityFieldLayer d => d.biomeMap!=null,
+                    HeightFieldHermiteLayer image => image.biomeMap!=null,
+                    NoiseGraphDensityFieldLayer g => g.biomeMap!=null,
+                    NoiseGraphHermiteLayer graph => graph.biomeMap!=null,
+                    _ => false
+                };
+                if (materialMode!=MeshingMaterialMode.SingleMaterial && (mapped || layer.materialId>=0))
+                    words=PaletteWords;
+                tagged |= TagChannel(layer)!=TerrainTagChannel.None;
+                if (tagged || layer.surfaceTint != Color.white) words = Math.Max(words,TintWords);
+                if (layer is HermiteLayerBase h && h.blendMode == DualContouringObject.LayerBlendMode.MergeConstraints)
+                    words = PaletteWords;
+            }
+            if (Dual) words += PositionWords;
+            if (fieldWords != words)
+            {
+                fieldWords = words;
+                partialUpdate = false;
+                if (!FullChunkBake)
+                {
+                    bakeJobs.Clear();
+                    nodeRegions.Clear();
+                    PlanChunkBake(owner,null);
+                }
+            }
+            shader.SetInt("_EdgeTags",tagged && baking ? 1 : 0);
+            shader.SetInt("_FieldWords",fieldWords);
+            shader.SetInt("_AttributeWords",Dual ? fieldWords-PositionWords : fieldWords);
             hasBiomes = false;
+            densityRebuilt = streamDensity ? 0 : jobs.Count;
+            if (streamDensity)
+                for (int i=0; i<bakeJobs.Count; ++i)
+                    if (i == 0 || ChunkKey(i) != ChunkKey(i-1)) ++densityRebuilt;
+            if (!baking && partialUpdate)
+            {
+                Reserve(ref blocks,bakeJobs.Count,BlockStride);
+                blocks.SetData(bakeJobs);
+                int release = ResolveKernel("ReleaseResident");
+                shader.SetInt("_BlocksCount",bakeJobs.Count);
+                shader.SetInt("_ResidentChunks",densityChunks.Count);
+                shader.SetBuffer(release,"_Blocks",blocks);
+                shader.SetBuffer(release,"_Pool",pagePool);
+                shader.SetBuffer(release,"_Indices",indices);
+                Submit(shader,release,1);
+            }
+            if (streamDensity)
+            {
+                batchOwner = owner;
+                if (deferred) densityRebuilt=densityChunkCount;
+                scheduled = densityRebuilt;
+                if (!baking) Finish(RunDensityBatches(null,null));
+                return;
+            }
+            BindDensityStorage(Vector3Int.zero,grid,jobs);
             shader.SetInt("_DualPass",0);
             if (partialUpdate)
             {
@@ -151,9 +250,14 @@ namespace PiDev.WorldFlow.Terrain
                 }
             }
             else EvaluateDensity(owner,field,-Vector3Int.one,sampleSize);
-            densityRebuilt = jobs.Count;
             if (nodeRegions.Count == 0) nodeRegions.Add(new BoundsInt(Vector3Int.zero,grid));
+            Finish(ExtractWindow(owner));
+            if (dispatchTimes != null && vertexCount == 0) ExplainEmptyField(owner);
+            fieldValid = true;
+        }
 
+        IEnumerable<int> ExtractWindow(TerrainFieldObject owner)
+        {
             if (contour != null) BuildContour(owner);
             else
             {
@@ -161,9 +265,47 @@ namespace PiDev.WorldFlow.Terrain
                 Reserve(ref gradients,Dual ? samples : 1,3*sizeof(float));
                 if (Dual) BuildDual((DensityFieldObject)owner);
             }
-            ExtractDensity();
-            fieldValid = true;
+            foreach (var wait in ExtractDensity()) yield return wait;
         }
+
+        void ExplainEmptyField(TerrainFieldObject owner)
+        {
+            string message = $"Empty terrain in local bounds {bounds} with {densityLayers.Count} active layers. ";
+            if (densityLayers.Count == 0)
+            {
+                Debug.LogWarning(message + "Add an enabled child layer of the matching terrain type with Alpha above zero.",owner);
+                return;
+            }
+            const uint solid = 1, air = 2, zero = 4, invalid = 8, crossing = 16;
+            var flags = new uint[1];
+            status.SetData(flags);
+            // Contouring normally has no dual-grid link buffer. The shared
+            // inspection kernel still requires a binding for its dual branch.
+            if (contour != null) Reserve(ref links,1,sizeof(uint));
+            int kernel = ResolveKernel("InspectDensity");
+            shader.SetBuffer(kernel,"_Status",status);
+            shader.SetBuffer(kernel,"_Blocks",blocks);
+            shader.SetBuffer(kernel,"_Values",Dual ? dualField : field);
+            shader.SetBuffer(kernel,"_Links",links);
+            Run(kernel,cellJobs);
+            status.GetData(flags);
+            uint result = flags[0];
+            string reason = result == 0 ? "The GPU returned no sample flags. Check compute shader errors." :
+                (result & invalid) != 0 ? "The field contains NaN values." :
+                (result & crossing) != 0 && clipVolume ? "Sampled cells cross zero, but no triangles survived inside Local Bounds. Check the surface location and LOD." :
+                (result & crossing) != 0 ? "Samples cross zero but extraction emitted no triangles. Check the extraction kernel and LOD." :
+                (result & solid) == 0 ? "No positive density. Check layer coverage, blend mode and elevation." :
+                (result & (air|zero)) == 0 ? "All samples are solid. Volume noise needs values at or below zero as well as positive values." :
+                "Solid and air samples occur in separate regions. No sampled cell crosses zero.";
+            Debug.LogWarning(message + reason,owner);
+        }
+
+        static TerrainTagChannel TagChannel(VolumeFieldLayer layer) => layer switch
+        {
+            NoiseGraphDensityFieldLayer d => d.tagChannel,
+            NoiseGraphHermiteLayer h => h.tagChannel,
+            _ => TerrainTagChannel.None
+        };
 
         void EvaluateDensity(TerrainFieldObject owner, ComputeBuffer target, Vector3Int low, Vector3Int size,
             HermiteLayerBase constraint = null)
@@ -179,35 +321,40 @@ namespace PiDev.WorldFlow.Terrain
                 var layer = densityLayers[i];
                 if (merging ? layer != constraint : layer is HermiteLayerBase h &&
                     h.blendMode == DualContouringObject.LayerBlendMode.MergeConstraints) continue;
+                shader.SetInt("_TagChannel",(int)TagChannel(layer));
                 shader.SetInt("_Blend",merging ? 0 : layer.Operation);
                 shader.SetFloat("_Alpha",merging ? 1 : layer.alpha);
+                Color32 tint = layer.surfaceTint;
+                shader.SetInt("_LayerTint",tint.r | (tint.g << 8) | (tint.b << 16));
                 shader.SetFloat("_Smoothness",layer.smoothness);
                 if (merging) shader.SetInt("_HasPalette",0);
                 switch (layer)
                 {
-                    case HeightmapDensityFieldLayer d: Image(d.heightmap,d.biomeMap,d.imageBounds); break;
-                    case HeightFieldHermiteLayer image: Image(image.heightmap,image.biomeMap,image.imageBounds); break;
+                    case HeightmapDensityFieldLayer d: Image(d.heightmap,d.biomeMap,d.imageBounds,d.imageMode,d.depth,d.threshold); break;
+                    case HeightFieldHermiteLayer image: Image(image.heightmap,image.biomeMap,image.imageBounds,image.imageMode,image.depth,image.threshold); break;
                     case NoiseGraphDensityFieldLayer g:
                         Noise(g.field,g.biomeMap,g.domain,g.frequency,g.amplitude,g.bias,g.dataOffset);
                         break;
                     case NoiseGraphHermiteLayer graph:
                         Noise(graph.field,graph.biomeMap,graph.domain,graph.frequency,graph.amplitude,graph.bias,graph.dataOffset);
                         break;
-                    case PaintDensityFieldLayer sculpt: Paint(sculpt.edits); break;
-                    case PaintHermiteLayer hermite: Paint(hermite.edits); break;
+                    case PaintDensityFieldLayer sculpt: Paint(sculpt.edits,sculpt.paint); break;
+                    case PaintHermiteLayer hermite: Paint(hermite.edits,hermite.paint); break;
                     default: throw new NotSupportedException($"Unsupported field layer {layer.name}.");
                 }
 
-                void Image(Texture heightmap, Texture biomeMap, Bounds box)
+                void Image(Texture heightmap, Texture biomeMap, Bounds box, VolumeImageMode mode, float depth, float threshold)
                 {
                     if (heightmap == null || heightmap.dimension != TextureDimension.Tex2D ||
                         box.size.x <= 0 || box.size.z <= 0 ||
                         (biomeMap != null && biomeMap.dimension != TextureDimension.Tex2D))
                         throw new ArgumentException($"Check 2D textures and XZ bounds on {layer.name}.");
                     if (!merging) ConfigurePalette(owner,layer,biomeMap != null);
+                    shader.SetInt("_ImageMode",(int)mode);
+                    shader.SetFloat("_ExtrudeDepth",depth);
+                    shader.SetFloat("_ImageThreshold",threshold);
                     int kernel = Kernel("ImageField");
-                    shader.SetVector("_ImageRect",new Vector4(box.min.x,box.min.z,box.size.x,box.size.z));
-                    shader.SetVector("_ImageY",new Vector4(box.min.y,box.size.y));
+                    SetImageProjection(owner.transform, layer.transform, box, false);
                     shader.SetTexture(kernel,"_Image",heightmap);
                     shader.SetTexture(kernel,"_BiomeImage",biomeMap != null ? biomeMap : Texture2D.whiteTexture);
                     Run(kernel,total);
@@ -224,17 +371,49 @@ namespace PiDev.WorldFlow.Terrain
                     shader.SetFloat("_Amplitude",amplitude);
                     shader.SetFloat("_Bias",bias);
                     shader.SetVector("_Offset",offset);
-                    Graph(source,Kernel("GraphField"));
-                    if (mapped) Graph(biome,Kernel("GraphPalette"));
+                    if (domain == NoiseGraphDensityFieldLayer.Domain.Heightmap && target != dualField)
+                    {
+                        int columns = checked(size.x*size.z);
+                        Reserve(ref columnValues,columns,4*sizeof(float));
+                        Project(source,"ApplyColumnHeight");
+                        if (mapped) Project(biome,"ApplyColumnPalette");
+                        void Project(NFLGraphNodeResult result,string apply)
+                        {
+                            int sample = ResolveKernel("SampleColumns");
+                            shader.SetBuffer(sample,"_ColumnValues",columnValues);
+                            Graph(result,sample,columns);
+                            int k = Kernel(apply);
+                            shader.SetBuffer(k,"_ColumnValues",columnValues);
+                            Run(k,total);
+                        }
+                        return;
+                    }
+                    Graph(source,Kernel("GraphField"),total);
+                    if (mapped) Graph(biome,Kernel("GraphPalette"),total);
                 }
 
-                void Paint(VolumeSculptData edits)
+                void Paint(VolumeSculptData edits,SculptVolume resolved)
                 {
                     if (!merging) ConfigurePalette(owner,layer,false);
-                    if (paintData == null || paintData.Length != samples) paintData = new Vector2[samples];
-                    edits.CopyTo(paintData,firstVoxel-Vector3Int.one,sampleSize);
+                    if (edits.HasData) UploadVoxels(edits);
+                    // Dual samples can be relocated outside their source lattice cell.
+                    Bounds? region = null;
+                    if (target!=dualField)
+                    {
+                        Vector3 span=(Vector3)size*voxel;
+                        region=new Bounds(fieldMin+(Vector3)low*voxel+span*.5f,span);
+                    }
+                    ApplyPaint(resolved,owner.transform,layer.transform,false,target,total,region);
+                }
+
+                void UploadVoxels(VolumeSculptData edits)
+                {
+                    if (paintData == null || paintData.Length < samples) paintData = new Vector2[samples];
+                    var lattice = Matrix4x4.TRS(owner.VolumeSettings.chunkingOffset,Quaternion.identity,Vector3.one*voxel);
+                    var toPaint = lattice.inverse*layer.transform.worldToLocalMatrix*owner.transform.localToWorldMatrix*lattice;
+                    edits.CopyTo(paintData,firstVoxel+storageMin-Vector3Int.one,sampleSize,toPaint);
                     Reserve(ref paint,samples,sizeof(float)*2);
-                    paint.SetData(paintData);
+                    paint.SetData(paintData,0,0,samples);
                     int kernel = Kernel("PaintField");
                     shader.SetBuffer(kernel,"_Paint",paint);
                     Run(kernel,total);
@@ -243,21 +422,21 @@ namespace PiDev.WorldFlow.Terrain
 
             int Kernel(string name)
             {
-                int k = shader.FindKernel(name);
+                int k = ResolveKernel(name);
                 shader.SetBuffer(k,"_Values",target);
                 return k;
             }
 
-            void Graph(NFLGraphNodeResult graphResult, int kernel)
+            void Graph(NFLGraphNodeResult graphResult, int kernel,int length)
             {
-                int batch = graphResult.BindSamples(shader,kernel,Math.Min(total,MaxDispatch),out int node);
+                int batch = graphResult.BindSamples(shader,kernel,Math.Min(length,MaxDispatch),out int node);
                 shader.SetInt("_Node",node);
-                for (int first=0; first<total;)
+                for (int first=0; first<length;)
                 {
-                    int count = Math.Min(batch,total-first);
+                    int count = Math.Min(batch,length-first);
                     shader.SetInt("_First",first);
                     shader.SetInt("_Count",count);
-                    shader.Dispatch(kernel,(count+Threads-1)/Threads,1,1);
+                    Submit(shader, kernel, (count+Threads-1)/Threads);
                     first += count;
                 }
             }
@@ -287,13 +466,36 @@ namespace PiDev.WorldFlow.Terrain
             shader.SetInt("_RedBlend",red ? 1 : 0);
         }
 
+        int[] batchLevels;
+        void UploadLevels()
+        {
+            var low = storageMin/n;
+            var size = (storageMin+storageSize-Vector3Int.one)/n-low+Vector3Int.one;
+            int count = Volume(size);
+            if (batchLevels == null || batchLevels.Length<count) batchLevels=new int[count];
+            int i=0;
+            for (int z=0;z<size.z;z++)
+            for (int y=0;y<size.y;y++)
+            {
+                if (deferred)
+                {
+                    for (int x=0;x<size.x;x++) batchLevels[i+x]=WindowLevel(low+new Vector3Int(x,y,z));
+                }
+                else Array.Copy(lods,ChunkIndex(low+new Vector3Int(0,y,z)),batchLevels,i,size.x);
+                i+=size.x;
+            }
+            SetTriple("_LodMin",low);
+            SetTriple("_LodSize",size);
+            Reserve(ref levelsBuffer,count,sizeof(int));
+            levelsBuffer.SetData(batchLevels,0,0,count);
+        }
+
         void BuildDual(DensityFieldObject owner)
         {
-            Reserve(ref dualField,samples,FieldStride);
+            Reserve(ref dualField,checked(samples*fieldWords),FieldStride);
             Reserve(ref features,samples,4*sizeof(float));
-            Reserve(ref levelsBuffer,lods.Length,sizeof(int));
-            levelsBuffer.SetData(lods);
-            int fit = shader.FindKernel("FitNodes");
+            UploadLevels();
+            int fit = ResolveKernel("FitNodes");
             shader.SetBuffer(fit,"_Values",field);
             shader.SetBuffer(fit,"_Features",features);
             shader.SetBuffer(fit,"_Lods",levelsBuffer);
@@ -304,7 +506,7 @@ namespace PiDev.WorldFlow.Terrain
                 shader.SetInt("_Size",step);
                 RunNodes(fit,step);
             }
-            int place = shader.FindKernel("DualPoints");
+            int place = ResolveKernel("DualPoints");
             shader.SetInt("_MaxSide",side);
             shader.SetBuffer(place,"_Features",features);
             shader.SetBuffer(place,"_Values",field);
@@ -328,49 +530,79 @@ namespace PiDev.WorldFlow.Terrain
             }
         }
 
-        void ExtractDensity()
+        bool retrySmallerBatch;
+        IEnumerable<int> ExtractDensity()
         {
-            int slots = chunkBake ? bakeJobs.Count : Slots ? materialCount : 1;
+            var active = streamDensity ? batchJobs : bakeJobs;
+            bool perBlock = baking && (chunkBake || streamDensity);
+            int slots = perBlock ? active.Count : Slots ? materialCount : 1;
             int commands = baking ? slots : checked(slots*densityChunks.Count);
-            if (drawArgs == null || drawArgs.count < commands)
+            int elements = baking ? checked(commands*CommandWords) : commands;
+            if (drawArgs == null || drawArgs.count < elements)
             {
                 drawArgs?.Dispose();
-                drawArgs = new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.IndirectArguments,
-                    commands,GraphicsBuffer.IndirectDrawArgs.size);
+                drawArgs = baking
+                    ? new GraphicsBuffer(GraphicsBuffer.Target.Raw,elements,sizeof(uint))
+                    : new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.IndirectArguments,
+                        commands,GraphicsBuffer.IndirectDrawArgs.size);
             }
-            Reserve(ref status,1,sizeof(uint));
-            shader.SetInt("_BlocksCount",chunkBake || !baking ? bakeJobs.Count : densityChunks.Count);
+            const int statusWords = 2; // current batch and accumulated overflow
+            Reserve(ref status,statusWords,sizeof(uint));
+            shader.SetInt("_BlocksCount",perBlock || !baking ? active.Count : densityChunks.Count);
             shader.SetInt("_ResidentChunks",baking ? 0 : densityChunks.Count);
             shader.SetInt("_PageVertices",PageVertices);
-            shader.SetInt("_ChunkBake",chunkBake ? 1 : 0);
+            shader.SetInt("_ChunkBake",perBlock ? 1 : 0);
             shader.SetInt("_Commands",slots);
-            shader.SetInt("_Slots",chunkBake ? 1 : slots);
-            int reset = shader.FindKernel(baking ? "ClearOutput" : "ClearResident");
+            shader.SetInt("_Slots",perBlock ? 1 : slots);
+            int reset = ResolveKernel(baking ? "ClearOutput" : "ClearResident");
             int pages = 0;
             if (!baking)
             {
                 if (previousCapacity < 1) throw new ArgumentException("Resident triangle capacity must be positive.");
                 pages = (previousCapacity-1)/TrianglesPerPage+1;
-                Reserve(ref pagePool,checked(PoolHeader + RangeWords*densityChunks.Count + pages),sizeof(uint));
+                Reserve(ref pagePool,checked(PoolHeader + RangeWords*densityChunks.Count + pages + virtualPages),sizeof(uint));
                 shader.SetInt("_FullUpdate",FullChunkBake ? 1 : 0);
+                shader.SetInt("_FirstBatch",!streamDensity || firstBatch ? 1 : 0);
+                shader.SetInt("_ResetPool",FullChunkBake && (!streamDensity || firstBatch) ? 1 : 0);
                 shader.SetInt("_PageCount",pages);
-                shader.SetInt("_MaxCaseIndices",MaxCaseIndices);
+                shader.SetInt("_TablePages",virtualPages);
                 shader.SetBuffer(reset,"_Blocks",blocks);
                 shader.SetBuffer(reset,"_Pool",pagePool);
             }
             shader.SetBuffer(reset,"_Args",drawArgs);
-            Run(reset,baking ? slots : bakeJobs.Count);
-            int count = ExtractionKernel(contour == null ? "Count" : "CountContour");
+            Run(reset,baking ? slots : active.Count);
+            // Votes and projection never change topology. Only slot-partitioned
+            // draws need their material decision before the emit pass.
+            int count = ExtractionKernel(contour == null ? "Count" : "CountContour",
+                ExactCuts || (slots > 1 && !perBlock && materialCuts != TerrainBoundaryMode.None));
             Run(count,cellJobs);
             bool readback = baking;
             int capacity = 0;
             if (readback)
             {
-                if (countsReadback == null || countsReadback.Length < slots)
-                    countsReadback = new GraphicsBuffer.IndirectDrawArgs[slots];
-                drawArgs.GetData(countsReadback,0,0,slots);
-                for (int i=0; i<slots; i++) capacity = checked(capacity+(int)countsReadback[i].vertexCountPerInstance);
-                if (capacity == 0) return;
+                if (countsReadback == null || countsReadback.Length < elements)
+                    countsReadback = new uint[elements];
+                foreach (var wait in ReadCommands(countsReadback,elements)) yield return wait;
+                int limit = cellJobs*MaxCaseIndices;
+                for (int i=0; i<slots; i++)
+                {
+                    int word = i*CommandWords;
+                    uint verticesInCommand = countsReadback[word];
+                    int remaining = ExactCuts || clipVolume ? int.MaxValue-capacity :
+                        perBlock ? active[i].count*MaxCaseIndices : limit-capacity;
+                    if (countsReadback[word+1] != 1 || verticesInCommand % Triangle != 0 || verticesInCommand > remaining)
+                        throw new InvalidOperationException($"Invalid density GPU command {i} with {verticesInCommand} vertices. Check compute buffer and dispatch errors.");
+                    capacity += (int)verticesInCommand;
+                }
+                if (capacity == 0) yield break;
+                long outputBudget=TerrainGpuBudget-(long)samples*sampleBytes;
+                if (streamDensity && active.Count>1 &&
+                    ((long)capacity*(VertexStride+sizeof(uint))>outputBudget ||
+                     (long)capacity*VertexStride>SystemInfo.maxGraphicsBufferSize))
+                {
+                    retrySmallerBatch=true;
+                    yield break;
+                }
             }
             else capacity = checked(pages*PageVertices);
             if (capacity < Triangle) throw new ArgumentException("Resident triangle capacity must be positive.");
@@ -378,7 +610,7 @@ namespace PiDev.WorldFlow.Terrain
             Reserve(ref indices,baking ? capacity : virtualPages,sizeof(uint));
             vertexCount = indexCount = capacity;
             shader.SetInt("_Capacity",capacity);
-            int prefix = shader.FindKernel(baking ? "Prefix" : "AllocateResident");
+            int prefix = ResolveKernel(baking ? "Prefix" : "AllocateResident");
             if (!baking)
             {
                 shader.SetBuffer(prefix,"_Blocks",blocks);
@@ -387,22 +619,28 @@ namespace PiDev.WorldFlow.Terrain
             }
             shader.SetBuffer(prefix,"_Args",drawArgs);
             shader.SetBuffer(prefix,"_Status",status);
-            shader.Dispatch(prefix,1,1,1);
-            int emit = ExtractionKernel(contour == null ? "Emit" : "EmitContour");
+            Submit(shader, prefix, 1);
+            int emit = ExtractionKernel(contour == null ? "Emit" : "EmitContour",BoundaryPass);
             shader.SetBuffer(emit,"_Status",status);
             shader.SetBuffer(emit,"_Vertices",vertices);
             shader.SetBuffer(emit,"_Indices",indices);
             Run(emit,cellJobs);
-            if (!readback && !checkingOverflow && SystemInfo.supportsAsyncGPUReadback)
+            if (!readback && (!streamDensity || lastBatch) && !checkingOverflow && SystemInfo.supportsAsyncGPUReadback)
             {
                 checkingOverflow = true;
                 AsyncGPUReadback.Request(status,OverflowResult);
             }
 
-            int ExtractionKernel(string name)
+            int ExtractionKernel(string name, bool boundaries)
             {
-                int kernel = shader.FindKernel(name);
+                int kernel = ResolveKernel(boundaries ? name+"Boundaries" : name);
                 shader.SetBuffer(kernel,"_Values",Dual ? dualField : field);
+                if (boundaries)
+                {
+                    if (!Dual) Reserve(ref dualField,1,FieldStride);
+                    shader.SetBuffer(kernel,"_Primal",Dual ? field : dualField);
+                    if (contour != null) shader.SetBuffer(kernel,"_Cases",cases);
+                }
                 shader.SetBuffer(kernel,"_Blocks",blocks);
                 shader.SetBuffer(kernel,"_Args",drawArgs);
                 if (contour != null)
@@ -422,7 +660,7 @@ namespace PiDev.WorldFlow.Terrain
         {
             checkingOverflow = false;
             if (disposed || request.hasError) return;
-            bool overflow = request.GetData<uint>()[0] != 0;
+            bool overflow = request.GetData<uint>()[1] != 0;
             if (overflow && !overflowReported)
                 Debug.LogError("Density page pool exhausted. Increase Resident Triangle Capacity and request a full rebuild.");
             overflowReported = overflow;

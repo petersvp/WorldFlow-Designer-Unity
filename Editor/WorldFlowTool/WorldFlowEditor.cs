@@ -55,6 +55,8 @@ namespace PiDev.WorldFlow.Editor
                 context.SelectedComponent = context.Canvas;
         }
 
+        internal static event System.Action CoreToolChanged;
+
         public static void SetActiveCoreObjectTool(WorldFlowEditorContext.CoreObjectTool tool)
         {
             RefreshContext();
@@ -64,6 +66,7 @@ namespace PiDev.WorldFlow.Editor
                 ToolManager.SetActiveContext<GameObjectToolContext>();
             else
                 ToolManager.SetActiveContext<WorldFlowToolContext>();
+            CoreToolChanged?.Invoke();
         }
 
         public static void OnSceneGUI(SceneView view)

@@ -183,21 +183,28 @@ namespace PiDev.WorldFlow.Editor
 
         static GUIStyle stateIconToggleStyle;
 
-        protected abstract bool IsSmoothnessMode(string modeName);
-
         public override void OnInspectorGUI()
         {
+            DrawComposition(serializedObject);
+            TerrainSculpt.DrawInspector((CanvasLayer)target);
             serializedObject.Update();
+            DrawPropertiesExcluding(serializedObject, "m_Script", "blendMode", "alpha", "smoothness");
+            serializedObject.ApplyModifiedProperties();
+        }
 
-            SerializedProperty blendMode = serializedObject.FindProperty("blendMode");
-            SerializedProperty alpha = serializedObject.FindProperty("alpha");
-            SerializedProperty smoothness = serializedObject.FindProperty("smoothness");
-            SerializedProperty isEnabled = serializedObject.FindProperty("isEnabled");
-            SerializedProperty isLocked = serializedObject.FindProperty("isLocked");
+        internal static void DrawComposition(SerializedObject data)
+        {
+            data.Update();
+
+            SerializedProperty blendMode = data.FindProperty("blendMode");
+            SerializedProperty alpha = data.FindProperty("alpha");
+            SerializedProperty smoothness = data.FindProperty("smoothness");
+            SerializedProperty isEnabled = data.FindProperty("isEnabled");
+            SerializedProperty isLocked = data.FindProperty("isLocked");
             bool showSmoothness = blendMode != null && smoothness != null &&
                 blendMode.propertyType == SerializedPropertyType.Enum &&
                 blendMode.enumValueIndex >= 0 && blendMode.enumValueIndex < blendMode.enumNames.Length &&
-                IsSmoothnessMode(blendMode.enumNames[blendMode.enumValueIndex]);
+                blendMode.enumNames[blendMode.enumValueIndex].StartsWith("Smooth");
 
             EditorGUILayout.BeginHorizontal();
             if (isLocked != null && isEnabled != null)
@@ -211,8 +218,7 @@ namespace PiDev.WorldFlow.Editor
             if (showSmoothness)
                 EditorGUILayout.PropertyField(smoothness);
 
-            DrawPropertiesExcluding(serializedObject, "m_Script", "blendMode", "alpha", "smoothness");
-            serializedObject.ApplyModifiedProperties();
+            data.ApplyModifiedProperties();
         }
 
         static void DrawStateToggles(SerializedProperty isLocked, SerializedProperty isEnabled)
@@ -260,34 +266,11 @@ namespace PiDev.WorldFlow.Editor
     }
 
     [CustomEditor(typeof(HeightfieldLayerBase), true)]
-    public class HeightfieldLayerDefaultInspector : TerrainLayerDefaultInspector
-    {
-        protected override bool IsSmoothnessMode(string modeName)
-        {
-            return modeName == nameof(HeightfieldObject.LayerBlendMode.SmoothMin) ||
-                modeName == nameof(HeightfieldObject.LayerBlendMode.SmoothMax);
-        }
-    }
+    public class HeightfieldLayerDefaultInspector : TerrainLayerDefaultInspector { }
 
     [CustomEditor(typeof(DensityFieldLayerBase), true)]
-    public class DensityFieldLayerDefaultInspector : TerrainLayerDefaultInspector
-    {
-        protected override bool IsSmoothnessMode(string modeName)
-        {
-            return modeName == nameof(DensityFieldObject.LayerBlendMode.SmoothUnion) ||
-                modeName == nameof(DensityFieldObject.LayerBlendMode.SmoothIntersection) ||
-                modeName == nameof(DensityFieldObject.LayerBlendMode.SmoothDifference);
-        }
-    }
+    public class DensityFieldLayerDefaultInspector : TerrainLayerDefaultInspector { }
 
     [CustomEditor(typeof(HermiteLayerBase), true)]
-    public class HermiteLayerDefaultInspector : TerrainLayerDefaultInspector
-    {
-        protected override bool IsSmoothnessMode(string modeName)
-        {
-            return modeName == nameof(DualContouringObject.LayerBlendMode.SmoothUnion) ||
-                modeName == nameof(DualContouringObject.LayerBlendMode.SmoothIntersection) ||
-                modeName == nameof(DualContouringObject.LayerBlendMode.SmoothDifference);
-        }
-    }
+    public class HermiteLayerDefaultInspector : TerrainLayerDefaultInspector { }
 }

@@ -48,6 +48,8 @@ namespace PiDev.WorldFlow.Terrain
 
             /// <summary>Uses an unbounded plane function. Generated terrain is limited to meshGenerationRadius around the selected meshing origin.</summary>
             InfinitePlane,
+            /// <summary>Camera-facing sector of the radius. A non-camera pin uses a disk.</summary>
+            CameraArc,
         }
 
         public enum LayerBlendMode

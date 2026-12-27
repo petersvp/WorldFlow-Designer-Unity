@@ -13,7 +13,7 @@ float3 ConstraintGradient(int3 p)
     [unroll] for (int axis=0; axis<3; ++axis)
     {
         int3 offset = LatticeAxis(axis);
-        Field a = _Values[Address(p-offset)], b = _Values[Address(p+offset)];
+        Field a = ReadField(Address(p-offset)), b = ReadField(Address(p+offset));
         bool left = a.weights.x > 0, right = b.weights.x > 0;
         float center = Value(p);
         g += offset * ((right ? b.pointValue.w : center) - (left ? a.pointValue.w : center)) *
@@ -38,7 +38,7 @@ void GatherHermite(inout DcNode q, int3 p, bool merging)
             float weight = 1;
             if (merging)
             {
-                weight = _ConstraintWeight*min(_Values[Address(low)].weights.x,_Values[Address(high)].weights.x);
+                weight = _ConstraintWeight*min(ReadField(Address(low)).weights.x,ReadField(Address(high)).weights.x);
                 if (weight <= 0) continue;
             }
             float t = EdgeFraction(a,b);
@@ -54,10 +54,10 @@ void GatherHermite(inout DcNode q, int3 p, bool merging)
 void HermiteCells(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
-    uint i = Index3(NodePosition(id,1),_Grid);
+    uint i = CellAddress(NodePosition(id,1));
     DcNode q = (DcNode)0;
     q.solution.w = 1;
-    GatherHermite(q,Coord3(i,_Grid),false);
+    GatherHermite(q,CellPosition(i),false);
     _Cells[i] = q;
 }
 
@@ -65,10 +65,10 @@ void HermiteCells(uint id : SV_DispatchThreadID)
 void MergeHermite(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
-    uint i = Index3(NodePosition(id,1),_Grid);
+    uint i = CellAddress(NodePosition(id,1));
     DcNode q = _Cells[i];
     if (q.diagonal.w == 0) return;
-    GatherHermite(q,Coord3(i,_Grid),true);
+    GatherHermite(q,CellPosition(i),true);
     _Cells[i] = q;
 }
 
@@ -140,7 +140,7 @@ void CollapseHermite(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
     int3 p = NodePosition(id,_Size);
-    int level = _Lods[Index3(p/_ChunkSide,_Grid/_ChunkSide)];
+    int level = _Lods[Index3(p/_ChunkSide-_LodMin,_LodSize)];
     if (level < 0 || _Size > (1<<max(level,0))) return;
     int child = _Size/2;
     DcNode q = (DcNode)0;
@@ -148,7 +148,7 @@ void CollapseHermite(uint id : SV_DispatchThreadID)
     [loop] for (uint k=0; k<8; ++k)
     {
         int3 offset = Corner(k)*child;
-        DcNode c = _Cells[Index3(p+offset,_Grid)];
+        DcNode c = _Cells[CellAddress(p+offset)];
         if (c.solution.w != child) return;
         AddChild(q,c,offset);
     }
@@ -161,14 +161,14 @@ void CollapseHermite(uint id : SV_DispatchThreadID)
         float mse = SolveQef(q)*_Voxel*_Voxel;
         if (mse > _ContourError*_ContourError) return;
     }
-    _Cells[Index3(p,_Grid)] = q;
+    _Cells[CellAddress(p)] = q;
 }
 
 [numthreads(THREADS,1,1)]
 void ContourVertices(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
-    uint index = Index3(NodePosition(id,1),_Grid);
+    uint index = CellAddress(NodePosition(id,1));
     DcNode q = _Cells[index];
     float side = q.solution.w;
     Vertex v = (Vertex)0;
@@ -176,7 +176,7 @@ void ContourVertices(uint id : SV_DispatchThreadID)
     if (q.diagonal.w > 0)
     {
         if (side == 1) SolveQef(q);
-        float3 lattice = float3(Coord3(index,_Grid))+q.solution.xyz;
+        float3 lattice = float3(CellPosition(index))+q.solution.xyz;
         float3 local = Local(lattice);
         v.position.xyz = local-_Origin;
         float3 n = q.normal.xyz;
@@ -187,6 +187,9 @@ void ContourVertices(uint id : SV_DispatchThreadID)
         int3 low = min(int3(floor(lattice)),_Grid-1);
         float3 t = lattice-low;
         float total = 0;
+        float3 rgb = 0;
+        float2 strongest = 0;
+        uint2 labels = 0;
         v.ids = float4(0,1,2,3);
         [loop] for (uint i=0; i<8; ++i)
         {
@@ -194,11 +197,20 @@ void ContourVertices(uint id : SV_DispatchThreadID)
             float3 factor = lerp(1-t,t,float3(offset));
             float w = factor.x*factor.y*factor.z;
             if (w <= 0) continue;
-            Field f = _Values[Address(low+offset)];
+            Field f = ReadField(Address(low+offset));
             total += w;
+            rgb += TintRGB(f.tint)*w;
+            if (w > strongest.x)
+            {
+                strongest = float2(w,strongest.x);
+                labels = uint2(f.tint,labels.x);
+            }
+            else if (w > strongest.y) { strongest.y = w; labels.y = f.tint; }
             if (_FixedWeights != 0) v.weights += f.weights*w;
             else BlendPalette(v,f.weights,1,f.ids,0,0,w/total);
         }
+        v.uv.zw = _ColorBoundaryMode == 0 ? float2(PackTint(rgb),PackTint(rgb)) : float2(labels);
+        v.normal.w = _ColorBoundaryMode == 0 ? 0 : strongest.y/max(strongest.x+strongest.y,MinGradientSquared);
     }
     // Same allocation, new layout. No other node is read during this dispatch.
     q.diagonal = v.position; q.crossTerm = v.normal; q.rhs = v.tangent;
@@ -210,10 +222,10 @@ uint LeafAt(int3 p)
 {
     [loop] for (int size=_MaxSide; size>1; size>>=1)
     {
-        uint index = Index3((p/size)*size,_Grid);
+        uint index = CellAddress((p/size)*size);
         if (_CellVertices[index].position.w >= size) return index;
     }
-    return Index3(p,_Grid);
+    return CellAddress(p);
 }
 
 // Flat minimal-edge traversal. Unit edges have exactly one lower-endpoint owner.
@@ -257,13 +269,16 @@ void ShadeCorner(inout Vertex v, float3 face)
     float3 tangent = float3(1,0,0)-n*n.x;
     v.tangent = float4(dot(tangent,tangent)>MinGradientSquared ? normalize(tangent) : float3(0,0,1),-1);
     v.position.w = 1;
-    v.uv.w = 0;
 }
 
 void ContourJob(uint job)
 {
     Block block; int3 p;
     FindCell(job,block,p);
+#ifdef WF_BOUNDARIES
+    uint2 projected = 0;
+    bool needsProjection = _MaterialBoundaryMode == CubicBoundary || _ColorBoundaryMode == CubicBoundary;
+#endif
     [loop] for (int axis=0; axis<3; ++axis)
     {
         uint4 polygon;
@@ -273,19 +288,25 @@ void ContourJob(uint job)
             Vertex a = _CellVertices[polygon.x], b = _CellVertices[polygon[i-1]], c = _CellVertices[polygon[i]];
             float3 area = cross(b.position.xyz-a.position.xyz,c.position.xyz-a.position.xyz);
             if (dot(area,area)==0) continue;
-            uint slot = CommandIndex(block,a,b,c);
-            uint dst;
-            _Args.InterlockedAdd(slot*16,3,dst);
 #ifndef WF_CONTOUR_COUNT
-            dst = PhysicalVertex(dst+_Args.Load(slot*16+8));
-            if (dst+2 >= _Capacity) continue;
             float3 face = normalize(area);
             ShadeCorner(a,face); ShadeCorner(b,face); ShadeCorner(c,face);
-            _Vertices[dst] = a; _Vertices[dst+1] = b; _Vertices[dst+2] = c;
-            if (_ResidentChunks == 0)
+            if (_EdgeTags!=0)
             {
-                _Indices[dst] = dst; _Indices[dst+1] = dst+1; _Indices[dst+2] = dst+2;
+                float tags=EdgeTags(ReadField(Address(p)),ReadField(Address(p+LatticeAxis(axis))));
+                a.position.w=tags; b.position.w=tags; c.position.w=tags;
             }
+#endif
+#ifdef WF_BOUNDARIES
+            if (needsProjection)
+            {
+                projected = ColumnLabels(p);
+                needsProjection = false;
+            }
+            PartitionSurface(block,a,b,c,projected);
+#else
+            SetTint(a,SurfaceTint(a)); SetTint(b,SurfaceTint(b)); SetTint(c,SurfaceTint(c));
+            OutputSurface(block,a,b,c);
 #endif
         }
     }

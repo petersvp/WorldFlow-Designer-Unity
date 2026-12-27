@@ -12,6 +12,7 @@ namespace PiDev.WorldFlow.Terrain
         readonly List<BoundsInt> touchedSamples = new();
         int[] previousLods;
         int previousMode, previousSide;
+        (Vector3,float,float,int,int,uint) previousWindow;
         float previousError, previousCrease;
         Vector3Int previousFirst;
         MeshingVertexChannels previousChannels;
@@ -32,7 +33,9 @@ namespace PiDev.WorldFlow.Terrain
             float error = contour != null ? contour.maxGeometricError : ((DensityFieldSettings)owner.VolumeSettings).dualError;
             float crease = contour != null ? contour.creaseAngle : 0;
             var channels = Channels(owner.commonSettings);
-            bool local = dirty != null && previousLods != null && previousLods.Length == lods.Length &&
+            var window=(lodOrigin,lodRadius,lodSpacing,maxLevel,lodTexture!=null ? lodTexture.GetInstanceID() : 0,
+                lodTexture!=null ? lodTexture.updateCount : 0u);
+            bool local = (!deferred || previousWindow.Equals(window)) && dirty != null && previousLods != null && previousLods.Length == lods.Length &&
                 previousFirst == firstVoxel && previousMode == algorithm && previousSide == n &&
                 previousError == error && previousCrease == crease && previousChannels == channels;
             if (local)
@@ -43,6 +46,7 @@ namespace PiDev.WorldFlow.Terrain
             {
                 if (previousLods == null || previousLods.Length != lods.Length) previousLods = new int[lods.Length];
                 Array.Copy(lods,previousLods,lods.Length);
+                previousWindow=window;
                 previousFirst = firstVoxel;
                 previousMode = algorithm;
                 previousSide = n;
@@ -56,6 +60,9 @@ namespace PiDev.WorldFlow.Terrain
                 foreach (var region in dirty)
                 {
                     DirtySamples(region,out var low,out var high);
+                    // A change can switch the projected source anywhere in a connected column.
+                    if (high.y < 0 || low.y > grid.y) continue;
+                    if (CubicCuts) { low.y = 0; high.y = grid.y; }
                     if (low.x <= high.x && low.y <= high.y && low.z <= high.z)
                         touchedSamples.Add(new BoundsInt(low,high-low+Vector3Int.one));
                 }
@@ -68,17 +75,17 @@ namespace PiDev.WorldFlow.Terrain
             for (int i=0; i<densityChunks.Count; ++i)
             {
                 var block = densityChunks[i];
-                if (local && !Touches(block.start,incident)) continue;
+                if (local && !Touches(block.start/n*n,incident)) continue;
                 var job = block;
                 job.first = cellJobs;
                 job.output = baking ? bakeJobs.Count : i;
                 bakeJobs.Add(job);
-                cellJobs = checked(cellJobs+job.count);
+                if (!streamDensity) cellJobs = checked(cellJobs+job.count);
             }
 
             // Octree nodes never collapse across base chunks. Rebuild only trees
             // touching the changed samples; adjacent owners reuse the cached trees.
-            if (local && incident && bakeJobs.Count > 0)
+            if (!streamDensity && local && incident && bakeJobs.Count > 0)
             {
                 for (int z=0; z<counts.z; z++)
                 for (int y=0; y<counts.y; y++)
@@ -124,24 +131,36 @@ namespace PiDev.WorldFlow.Terrain
             }
         }
 
-        Vector3Int ChunkKey(int i) => (firstVoxel+bakeJobs[i].start)/n;
+        int OutputSide => n/Subdivision;
+        Vector3Int ChunkKey(int i) => firstVoxel/OutputSide+bakeJobs[i].start/OutputSide;
 
         // Count and emit are batched. One readback covers the dirty ranges in
         // descriptor order. CPU clipping and submesh assignment stay per chunk.
-        public void ReadChunks(TerrainCommonSettings settings, Action<Vector3Int,Mesh> assign)
+        public IEnumerable<int> ReadChunks(TerrainCommonSettings settings, Action<Vector3Int,Mesh> assign)
         {
             if (!densityOutput)
             {
-                ReadHeightChunks(settings,assign);
-                return;
+                foreach (var step in ReadHeightChunks(settings,assign)) yield return step;
+                yield break;
+            }
+            if (streamDensity)
+            {
+                if (deferred && batchOwner!=null)
+                {
+                    foreach (var step in StreamWindows(assign)) yield return step;
+                }
+                else if (bakeJobs.Count != 0) foreach (var step in RunDensityBatches(assign,null)) yield return step;
+                yield break;
             }
             var stream = new Vertex[vertexCount];
             if (vertexCount > 0) vertices.GetData(stream,0,0,vertexCount);
+            bool hasGeometry = false;
             int first = 0;
             for (int i=0; i<bakeJobs.Count; ++i)
             {
-                int count = checked((int)countsReadback[i].vertexCountPerInstance);
+                int count = (int)countsReadback[i*CommandWords];
                 var key = ChunkKey(i);
+                adaptiveCounts?.Add((key,count));
                 if (count == 0)
                 {
                     assign(key,null);
@@ -150,12 +169,13 @@ namespace PiDev.WorldFlow.Terrain
                 var data = new Vertex[count];
                 Array.Copy(stream,first,data,0,count);
                 first += count;
-                var triangles = new int[count];
-                for (int j=0; j<count; ++j) triangles[j] = j;
-                var mesh = BuildMesh(settings,data,triangles);
+                var mesh = BuildTriangleStream(settings,data);
+                if (dispatchTimes != null && mesh.vertexCount > 0) hasGeometry = true;
                 mesh.name = $"C({key.x},{key.y},{key.z})";
                 assign(key,mesh);
             }
+            if (dispatchTimes != null && vertexCount > 0 && !hasGeometry)
+                Debug.LogWarning("The GPU emitted terrain triangles, but clipping or degenerate triangle removal discarded all of them.");
         }
     }
 }

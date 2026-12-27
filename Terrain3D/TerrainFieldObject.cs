@@ -19,6 +19,8 @@ namespace PiDev.WorldFlow.Terrain
         [System.NonSerialized] TerrainMesher resident;
         [System.NonSerialized] System.Collections.Generic.List<Bounds> dirtyRegions;
         [System.NonSerialized] bool requested;
+        [System.NonSerialized] Vector3? editFocus;
+        public bool FullBakeRequested => requested;
         [System.NonSerialized] bool ready;
         [System.NonSerialized] int submittedFrame = -1;
         [SerializeField, HideInInspector] Mesh bakedMesh;
@@ -35,6 +37,7 @@ namespace PiDev.WorldFlow.Terrain
         public void RequestMeshing()
         {
             requested = true;
+            editFocus=null;
             dirtyRegions?.Clear();
             QueueEditorChunkBake();
         }
@@ -45,7 +48,9 @@ namespace PiDev.WorldFlow.Terrain
         /// Editor requests update baked chunk filters. Runtime requests use the active output path.</summary>
         public void RequestMeshing(Bounds localBounds)
         {
-            if (requested) return;
+            editFocus=localBounds.center;
+            if (chunkGenerator!=null) chunkGenerator.brush=editFocus;
+            if (requested) { QueueEditorChunkBake(); return; }
             dirtyRegions ??= new();
             dirtyRegions.Add(localBounds);
             QueueEditorChunkBake();
@@ -56,6 +61,15 @@ namespace PiDev.WorldFlow.Terrain
 
         Vector3 ResolveOrigin(Camera camera)
         {
+            if (!Application.IsPlaying(gameObject) && this is HeightfieldObject height &&
+                (height.heightfieldSettings.meshingMode == HeightfieldObject.MeshingMode.GeometryClipmaps ||
+                 height.heightfieldSettings.meshingMode == HeightfieldObject.MeshingMode.UniformGrid))
+            {
+                var pin = commonSettings.meshOriginTransform;
+                if (pin != null && commonSettings.meshOriginMode != MeshingOriginMode.ActiveCamera)
+                    return transform.InverseTransformPoint(pin.position);
+                if (camera != null) return transform.InverseTransformPoint(camera.transform.position);
+            }
             switch (commonSettings.meshOriginMode)
             {
                 case MeshingOriginMode.OriginObject:
@@ -133,6 +147,12 @@ namespace PiDev.WorldFlow.Terrain
         }
 
 #if UNITY_EDITOR
+        public void BakeWithDiagnostics(Camera camera)
+        {
+            requested = true;
+            ScheduleBake?.Invoke(this,camera,true);
+        }
+
         [ContextMenu("Bake Terrain to MeshFilter")]
         protected void BakeInEditor()
         {
@@ -146,8 +166,9 @@ namespace PiDev.WorldFlow.Terrain
 #if UNITY_EDITOR
             UnityEditor.Undo.undoRedoPerformed += ReloadChunkBakes;
 #endif
+            lastInputs=Application.IsPlaying(gameObject) && commonSettings.terrainIsRuntimeDynamic ? InputSignature() : null;
             BindChunkBakes();
-            if (Application.IsPlaying(gameObject) && commonSettings.updateMode == UpdateMode.OnAwake) RequestMeshing();
+            if (Application.IsPlaying(gameObject) && commonSettings.terrainIsRuntimeDynamic && commonSettings.updateMode == UpdateMode.OnAwake) RequestMeshing();
             if (bakedMesh != null && TryGetComponent<MeshRenderer>(out var renderer))
                 TerrainMesher.BindBaked(renderer, commonSettings);
         }
@@ -156,6 +177,15 @@ namespace PiDev.WorldFlow.Terrain
         {
             // Edit-time enable only restores nonserialized material property blocks.
             if (!Application.IsPlaying(gameObject)) return;
+            if (!commonSettings.terrainIsRuntimeDynamic)
+            {
+                lastInputs=null;
+                if (ready) { RestoreBake(); ready = false; resident?.Dispose(); resident = null; }
+                return;
+            }
+            int inputs=InputSignature();
+            if (inputs!=lastInputs && !requested && !(dirtyRegions?.Count>0)) RequestMeshing();
+            lastInputs=inputs;
             bool bakeOnly = Delaunay || DensityBake ||
                 (VolumeSettings == null && !ready && meshRoot != null &&
                  (commonSettings.updateMode == UpdateMode.Manual || commonSettings.updateMode == UpdateMode.None));

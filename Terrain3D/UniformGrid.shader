@@ -12,7 +12,7 @@ Shader "WorldFlow/Uniform Grid"
     }
     SubShader
     {
-        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" }
+        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" "WorldFlowHeightDisplacement"="VertexHeightNormal" }
         Pass
         {
             Tags { "LightMode"="UniversalForward" }
@@ -31,6 +31,8 @@ Shader "WorldFlow/Uniform Grid"
                 float4 _BaseMap_ST;
                 float _ShowBiomes;
             CBUFFER_END
+            Texture2D<float4> _WfHeightNormal;
+            uint _WfHeightWidth;
             TEXTURE2D(_BaseMap);
             SAMPLER(sampler_BaseMap);
             TEXTURE2D_ARRAY(_WfTextureArray0);
@@ -51,6 +53,7 @@ Shader "WorldFlow/Uniform Grid"
                 float4x4 _WfToWorld, _WfNormalMatrix;
                 uint _WfChannels, _WfPageVertices;
                 float _WfOriginY;
+                float3 _WfHeightLimits;
                 #ifdef WF_CLIPPING
                     #include "TerrainClipMask.hlsl"
                 #endif
@@ -69,13 +72,14 @@ Shader "WorldFlow/Uniform Grid"
                 float4 tangentWS : TEXCOORD8;
                 float3 terrainPosition : TEXCOORD3;
                 float3 terrainNormal : TEXCOORD9;
+                half3 tint : COLOR0;
             };
 
             #ifdef WF_RESIDENT
             Varyings Vert(uint id : SV_VertexID)
             #else
             Varyings Vert(float3 position : POSITION, float3 normal : NORMAL, float4 tangent : TANGENT,
-                float2 uv : TEXCOORD0, float4 weights : TEXCOORD1, float4 ids : TEXCOORD2)
+                float2 uv : TEXCOORD0, float4 weights : TEXCOORD1, float4 ids : TEXCOORD2, half4 tint : COLOR, uint id : SV_VertexID)
             #endif
             {
                 Varyings output;
@@ -87,6 +91,7 @@ Shader "WorldFlow/Uniform Grid"
                     // Heightfields use a conventional index per vertex (page size 1).
                     uint physical = _WfIndices[id/_WfPageVertices] + id%_WfPageVertices;
                     GridVertex v = _WfVertices[physical];
+                    output.tint = float3(v.uv.zw,v.normal.w);
                     output.terrainPosition = float3(v.uv.x, v.position.y + _WfOriginY, v.uv.y);
                     output.terrainNormal = v.normal.xyz;
                     output.positionWS = mul(_WfToWorld, v.position).xyz;
@@ -96,7 +101,15 @@ Shader "WorldFlow/Uniform Grid"
                     output.tangentWS = float4(mul((float3x3)_WfToWorld,v.tangent.xyz),
                         v.tangent.w * sign(determinant((float3x3)_WfToWorld)));
                 #else
+                    [branch] if (_WfHeightWidth != 0)
+                    {
+                        float4 sampleData = _WfHeightNormal.Load(int3(id%_WfHeightWidth,id/_WfHeightWidth,0));
+                        position.y = sampleData.w;
+                        normal = sampleData.xyz;
+                        tangent = float4(normalize(float3(normal.y,-normal.x,0)),-1);
+                    }
                     output.positionWS = TransformObjectToWorld(position);
+                    output.tint = tint.rgb;
                     output.terrainPosition = position;
                     output.terrainNormal = normal;
                     output.normalWS = TransformObjectToWorldNormal(normal, false);
@@ -166,6 +179,10 @@ Shader "WorldFlow/Uniform Grid"
                 float3 px = ddx(input.positionWS), py = ddy(input.positionWS);
                 float3 dx = ddx(input.terrainPosition), dy = ddy(input.terrainPosition);
                 float2 ux = ddx(input.uv), uy = ddy(input.uv);
+                #ifdef WF_RESIDENT
+                    if (_WfHeightLimits.z != 0)
+                        clip(float2(input.terrainPosition.y-_WfHeightLimits.x,_WfHeightLimits.y-input.terrainPosition.y));
+                #endif
                 #if defined(WF_RESIDENT) && defined(WF_CLIPPING)
                     if (WfInsideHullUnion(input.terrainPosition) != (_WfInclusive != 0)) discard;
                 #endif
@@ -207,7 +224,7 @@ Shader "WorldFlow/Uniform Grid"
                 if (_ShowBiomes > 0) return half4(color,1);
                 Light sun = GetMainLight();
                 half3 lighting = SampleSH(n) + sun.color * saturate(dot(n, sun.direction));
-                return half4(color * lighting, 1);
+                return half4(color * input.tint * lighting, 1);
             }
             ENDHLSL
         }

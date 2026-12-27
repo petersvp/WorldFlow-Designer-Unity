@@ -7,10 +7,10 @@ namespace PiDev.WorldFlow.Terrain
     /// <remarks>
     /// Density has normalized signed semantics in the range -1 to 1, with a fixed zero isosurface.
     /// Positive density is solid. Layers start in air (-1) and compose bottom-to-top. The finite
-    /// chunk window stores a shared base lattice plus a one-sample gradient halo. Generation radius
+    /// chunk window uses a shared lattice with bounded batches and a gradient halo. Generation radius
     /// culls whole chunks. Local requests refresh an expanded density region and affected
     /// MeshFilters or resident GPU pages. Clean chunks retain their geometry.
-    /// LOD and radius do not reduce base lattice storage.
+    /// Larger windows resample the halo of each selected batch using global voxel coordinates.
     /// Density values need not be signed distances. PaintDensityFieldLayer.Import converts MCTest
     /// signed bytes with one scale on both sides of zero to preserve interpolation fractions.
     /// </remarks>

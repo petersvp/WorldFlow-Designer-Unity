@@ -1,14 +1,26 @@
 uint _Blend, _Node, _Volume, _RedBlend, _HasPalette;
 uint _ConstraintPass;
+uint _LayerTint, _TagChannel;
 float _Alpha, _Smoothness, _Frequency, _Amplitude, _Bias;
 float3 _Offset;
 float4 _LayerIds, _ImageRect;
 float2 _ImageY;
-float4x4 _TerrainToWorld;
+float4x4 _TerrainToImage;
 Texture2D<float4> _Image, _BiomeImage;
 SamplerState sampler_linear_clamp;
 StructuredBuffer<float2> _Paint;
 
+// A corner probe affects scheduling only. Thin or enclosed surfaces can be missed.
+StructuredBuffer<int3> _ProbeOrigins;
+RWStructuredBuffer<float> _Probes;
+[numthreads(THREADS,1,1)]
+void ProbeVolume(uint id : SV_DispatchThreadID)
+{
+    if (id>=_Count) return;
+    uint i=_First+id;
+    int3 p=_ProbeOrigins[i/8]+Corner(i%8)*_ChunkSide;
+    _Probes[i]=EvaluateRegisterProgram(_Node,Local(p)*_Frequency+_Offset,3,id).x*_Amplitude+_Bias;
+}
 uint FieldIndex(uint id)
 {
     return Address(_RegionMin + Coord3(_First+id,_RegionSize));
@@ -22,11 +34,13 @@ void InitField(uint id : SV_DispatchThreadID)
     uint index = Address(p);
     Field f;
     float3 pos = p;
-    if (_DualPass != 0) pos = _Values[index].pointValue.xyz;
+    if (_DualPass != 0) pos = ReadField(index).pointValue.xyz;
     f.pointValue = float4(pos,-1);
+    f.tag = 0;
+    f.tint = 0xffffffu;
     f.weights = float4(_ConstraintPass == 0 ? 1 : 0,0,0,0);
     f.ids = float4(0,1,2,3);
-    _Values[index] = f;
+    WriteField(index,f);
 }
 
 float SmoothUnion(float a, float b)
@@ -62,7 +76,10 @@ void ComposeDensity(inout Field f, float value, float coverage)
         case 9: result = a-b; break;
         case 10: result = a*b; break;
     }
-    f.pointValue.w = clamp(lerp(a,result,saturate(coverage*_Alpha)),-1,1);
+    float opacity = saturate(coverage*_Alpha);
+    f.pointValue.w = clamp(lerp(a,result,opacity),-1,1);
+    if (opacity > 0 && (_Blend == 0 || result != a)) f.tint = opacity >= 1 ? _LayerTint :
+        PackTint(lerp(TintRGB(f.tint),TintRGB(_LayerTint),opacity));
 }
 
 void ColorField(inout Field f, float4 map, float coverage)
@@ -75,20 +92,102 @@ void ColorField(inout Field f, float4 map, float coverage)
     f.ids = v.ids;
 }
 
+#include "TerrainBrush.hlsl"
+
+[numthreads(THREADS,1,1)]
+void SculptVolume(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint index = FieldIndex(id);
+    Field f = ReadField(index);
+    if (f.pointValue.x < -1) return;
+    SculptResult edit=SampleSculpt(Local(f.pointValue.xyz),true,true);
+    if (edit.shape.y>0)
+    {
+        ComposeDensity(f,edit.shape.x/edit.shape.y,edit.shape.y);
+        if (_HasPalette!=0) ColorField(f,float4(1,0,0,0),edit.shape.y);
+    }
+    if (_ConstraintPass==0)
+    {
+        Vertex v=(Vertex)0;
+        v.weights=f.weights;
+        v.ids=f.ids;
+        float3 tint=TintRGB(f.tint);
+        ApplySurface(v,tint,edit);
+        f.tint=PackTint(tint);
+        f.weights=v.weights;
+        f.ids=v.ids;
+    }
+    WriteField(index,f);
+}
+
+uint _ImageMode;
+float _ExtrudeDepth, _ImageThreshold;
 [numthreads(THREADS,1,1)]
 void ImageField(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
     uint index = FieldIndex(id);
-    Field f = _Values[index];
+    Field f = ReadField(index);
     if (f.pointValue.x < -1) return;
-    float3 world = mul(_TerrainToWorld,float4(Local(f.pointValue.xyz),1)).xyz;
-    float2 uv = (world.xz-_ImageRect.xy)/_ImageRect.zw;
+    float3 imagePoint = mul(_TerrainToImage,float4(Local(f.pointValue.xyz),1)).xyz;
+    float2 uv = (imagePoint.xz-_ImageRect.xy)/_ImageRect.zw;
     if (any(uv<0) || any(uv>1)) return;
     float4 height = _Image.SampleLevel(sampler_linear_clamp,uv,0);
-    ComposeDensity(f,(_ImageY.x+height.r*_ImageY.y-world.y)/_Band,height.a);
-    if (_HasPalette != 0) ColorField(f,_BiomeImage.SampleLevel(sampler_linear_clamp,uv,0),height.a);
-    _Values[index] = f;
+    float distanceY = _ImageY.x+height.r*_ImageY.y-imagePoint.y;
+    float coverage = height.a;
+    if (_ImageMode != 0)
+    {
+        float mask = _ImageMode == 1 ? height.a : dot(height.rgb,float3(.2126,.7152,.0722));
+        float slab = _ExtrudeDepth*.5-abs(imagePoint.y-(_ImageY.x+.5*_ImageY.y));
+        distanceY = min(slab,(mask-_ImageThreshold)*min(_ImageRect.z,_ImageRect.w));
+        coverage = 1;
+    }
+    ComposeDensity(f,distanceY/(_Band*length(_TerrainToImage[1].xyz)),coverage);
+    if (_HasPalette != 0) ColorField(f,_BiomeImage.SampleLevel(sampler_linear_clamp,uv,0),coverage);
+    WriteField(index,f);
+}
+
+RWStructuredBuffer<float4> _ColumnValues;
+
+[numthreads(THREADS,1,1)]
+void SampleColumns(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint i = _First+id;
+    int3 p = _RegionMin+int3(i%_RegionSize.x,0,i/_RegionSize.x);
+    float3 pos = Local(p)*_Frequency+_Offset;
+    _ColumnValues[i] = EvaluateRegisterProgram(_Node,float3(pos.xz,_Offset.y),2,id);
+}
+
+float4 Column(uint id)
+{
+    int3 p = Coord3(_First+id,_RegionSize);
+    return _ColumnValues[p.x+p.z*_RegionSize.x];
+}
+
+[numthreads(THREADS,1,1)]
+void ApplyColumnHeight(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint index = FieldIndex(id);
+    Field f = ReadField(index);
+    float4 graph = Column(id);
+    if (_TagChannel!=0) f.tag=(uint)round(saturate(graph[_TagChannel])*255);
+    float h = graph.x*_Amplitude+_Bias;
+    ComposeDensity(f,(h-Local(f.pointValue.xyz).y)/_Band,1);
+    if (_HasPalette == 1) ColorField(f,float4(1,0,0,0),1);
+    WriteField(index,f);
+}
+
+[numthreads(THREADS,1,1)]
+void ApplyColumnPalette(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint index = FieldIndex(id);
+    Field f = ReadField(index);
+    ColorField(f,Column(id),1);
+    WriteField(index,f);
 }
 
 float4 GraphValue(Field f, uint id)
@@ -102,12 +201,14 @@ void GraphField(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
     uint index = FieldIndex(id);
-    Field f = _Values[index];
+    Field f = ReadField(index);
     if (f.pointValue.x < -1) return;
-    float v = GraphValue(f,id).x*_Amplitude+_Bias;
+    float4 graph = GraphValue(f,id);
+    if (_TagChannel!=0) f.tag=(uint)round(saturate(graph[_TagChannel])*255);
+    float v = graph.x*_Amplitude+_Bias;
     ComposeDensity(f,_Volume != 0 ? v : (v-Local(f.pointValue.xyz).y)/_Band,1);
     if (_HasPalette == 1) ColorField(f,float4(1,0,0,0),1);
-    _Values[index] = f;
+    WriteField(index,f);
 }
 
 [numthreads(THREADS,1,1)]
@@ -115,10 +216,10 @@ void GraphPalette(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
     uint index = FieldIndex(id);
-    Field f = _Values[index];
+    Field f = ReadField(index);
     if (f.pointValue.x < -1) return;
     ColorField(f,GraphValue(f,id),1);
-    _Values[index] = f;
+    WriteField(index,f);
 }
 
 [numthreads(THREADS,1,1)]
@@ -126,7 +227,7 @@ void PaintField(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
     uint index = FieldIndex(id);
-    Field f = _Values[index];
+    Field f = ReadField(index);
     if (f.pointValue.x < -1) return;
     int3 low = floor(f.pointValue.xyz);
     float3 t = frac(f.pointValue.xyz);
@@ -135,11 +236,11 @@ void PaintField(uint id : SV_DispatchThreadID)
     {
         int3 offset = Corner(k);
         float3 w = lerp(1-t,t,float3(offset));
-        float2 s = _Paint[Address(min(low+offset,_Grid+1))];
+        float2 s = _Paint[Address(min(low+offset,_StorageMin+_StorageSize+1))];
         edit += float2(s.x*s.y,s.y)*w.x*w.y*w.z;
     }
     if (edit.y <= 0) return;
     ComposeDensity(f,edit.x/edit.y,edit.y);
     if (_HasPalette != 0) ColorField(f,float4(1,0,0,0),edit.y);
-    _Values[index] = f;
+    WriteField(index,f);
 }

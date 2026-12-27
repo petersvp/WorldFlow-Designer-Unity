@@ -1,91 +1,110 @@
 using UnityEditor;
 using UnityEditor.Overlays;
+using UnityEditor.EditorTools;
+using PiDev.WorldFlow.Terrain;
 using UnityEngine;
-using PiDev.WorldFlow.Editor.UI;
+using UnityEngine.UIElements;
 
 namespace PiDev.WorldFlow.Editor
 {
     [Icon("Packages/com.pidev.worldflow/Editor/UI/Icons/wfLogo.png")]
-    [Overlay(typeof(SceneView), "WorldFlow Subtool", true,
+    [Overlay(typeof(SceneView), "WorldFlow.SubtoolPanel", "WorldFlow Subtool", true,
         defaultDockZone = DockZone.RightColumn,
         defaultDockPosition = DockPosition.Bottom,
         defaultDockIndex = 0,
         defaultDisplay = true,
-        defaultHeight = 26,
         defaultLayout = Layout.Panel)]
-    public class WorldFlowSubToolOverlay : IMGUIOverlay, ITransientOverlay, ICreateHorizontalToolbar
+    public class WorldFlowSubToolOverlay : Overlay, ITransientOverlay
     {
-        const float ToolbarHeight = 26f;
-        const float ToolbarSpacing = 4f;
+        internal static event System.Action ShowRequested;
+        internal static void ShowBrush() => ShowRequested?.Invoke();
 
-        UnityEngine.UIElements.IMGUIContainer toolbarContent;
+        void ShowControls()
+        {
+            displayed=true;
+            OnSelectionChanged();
+        }
 
-        protected override Layout supportedLayouts => Layout.HorizontalToolbar;
+        const float PanelWidth=300f, LabelWidth=110f;
+        IMGUIContainer panel;
+
+        protected override Layout supportedLayouts => Layout.Panel;
 
         public bool visible => WorldFlowOverlay.IsAvailable;
 
         public override void OnCreated()
         {
             base.OnCreated();
+            OnSelectionChanged();
+            ToolManager.activeContextChanged += OnSelectionChanged;
+            WorldFlowEditor.CoreToolChanged += OnSelectionChanged;
+            ShowRequested += ShowControls;
             Selection.selectionChanged += OnSelectionChanged;
         }
 
         public override void OnWillBeDestroyed()
         {
+            ToolManager.activeContextChanged -= OnSelectionChanged;
+            WorldFlowEditor.CoreToolChanged -= OnSelectionChanged;
+            ShowRequested -= ShowControls;
             Selection.selectionChanged -= OnSelectionChanged;
-            toolbarContent = null;
+            panel = null;
             base.OnWillBeDestroyed();
         }
 
-        public OverlayToolbar CreateHorizontalToolbarContent()
+        public override VisualElement CreatePanelContent()
         {
-            OverlayToolbar overlayToolbar = new OverlayToolbar();
-            toolbarContent = new UnityEngine.UIElements.IMGUIContainer(OnGUI);
-            toolbarContent.style.flexShrink = 0f;
-            overlayToolbar.style.flexShrink = 0f;
-            overlayToolbar.Add(toolbarContent);
-            return overlayToolbar;
+            panel=new IMGUIContainer(DrawPanel);
+            panel.style.width=PanelWidth;
+            return panel;
         }
 
-        public override void OnGUI()
+        void DrawPanel()
         {
-            Rect toolbarRect = GUILayoutUtility.GetRect(0f, ToolbarHeight, GUILayout.ExpandWidth(true));
-            WfToolbar toolbar = new WfToolbar(ToolbarHeight)
+            float previous=EditorGUIUtility.labelWidth;
+            using var body=new EditorGUILayout.VerticalScope(EditorStyles.inspectorDefaultMargins);
+            try
             {
-                Spacing = ToolbarSpacing
-            };
-            toolbar.Begin(toolbarRect);
-            toolbar.Label("WorldFlow Subtool", EditorStyles.boldLabel);
-            toolbar.Space();
-            toolbar.Label(GetActiveToolName(), EditorStyles.toolbarButton);
-            toolbar.Space();
-            toolbar.Label("Shared drawing controls and tool settings", EditorStyles.centeredGreyMiniLabel);
-            toolbar.End();
+                EditorGUIUtility.labelWidth=LabelWidth;
+                EditorGUI.BeginChangeCheck();
+                if (CoreToolActive || !TerrainSculpt.DrawControls())
+                    EditorGUILayout.LabelField("TODO: Subtool for " + displayName,EditorStyles.wordWrappedLabel);
+                if (EditorGUI.EndChangeCheck()) SceneView.RepaintAll();
+            }
+            finally { EditorGUIUtility.labelWidth=previous; }
         }
 
         void OnSelectionChanged()
         {
-            if (toolbarContent == null) return;
-            toolbarContent.MarkDirtyLayout();
-            toolbarContent.MarkDirtyRepaint();
+            WorldFlowEditor.RefreshContext();
+            displayName=ContextName(WorldFlowEditor.context);
+            if (panel == null) return;
+            panel.MarkDirtyLayout();
+            panel.MarkDirtyRepaint();
         }
 
-        static string GetActiveToolName()
-        {
-            WorldFlowEditorContext context = WorldFlowEditor.context;
-            if (context == null) return "No active tool";
+        static bool CoreToolActive => ToolManager.activeContextType==typeof(WorldFlowToolContext) &&
+            WorldFlowEditor.context.ActiveCoreObjectTool!=WorldFlowEditorContext.CoreObjectTool.None;
 
-            switch (context.ActiveCoreObjectTool)
+        static string ContextName(WorldFlowEditorContext context)
+        {
+            if (CoreToolActive) return context.ActiveCoreObjectTool.ToString();
+            if (context.Object is TerrainFieldObject)
             {
-                case WorldFlowEditorContext.CoreObjectTool.Spline:
-                    return "Spline";
-                case WorldFlowEditorContext.CoreObjectTool.Volume:
-                    return "Volume";
-                case WorldFlowEditorContext.CoreObjectTool.Shape:
-                    return "Shape";
-                default:
-                    return "No active tool";
+                switch (context.Layer)
+                {
+                    case HeightfieldPaintLayer _: return "Heightfield Sculpt";
+                    case PaintDensityFieldLayer _: return "Density Sculpt";
+                    case PaintHermiteLayer _: return "Hermite Sculpt";
+                    case ImageHeightfieldLayer _: return "Heightfield Image";
+                    case HeightmapDensityFieldLayer _: return "Density Image";
+                    case HeightFieldHermiteLayer _: return "Hermite Image";
+                }
             }
+            var component=context.SelectedComponent;
+            if (component!=null)
+                return ObjectNames.NicifyVariableName(component.GetType().Name)+" · "+component.name;
+            return context.SelectedObject!=null ? context.SelectedObject.name : "WorldFlow";
         }
     }
 }

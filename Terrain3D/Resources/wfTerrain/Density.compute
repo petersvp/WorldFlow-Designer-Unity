@@ -1,14 +1,21 @@
 #pragma kernel InitField
 #pragma kernel ImageField
 #pragma kernel GraphField
+#pragma kernel SampleColumns
+#pragma kernel ProbeVolume
+#pragma kernel ApplyColumnHeight
+#pragma kernel ApplyColumnPalette
 #pragma kernel GraphPalette
 #pragma kernel PaintField
+#pragma kernel SculptVolume
 #pragma kernel FitNodes
 #pragma kernel DualPoints
 #pragma kernel ClearOutput
 #pragma kernel ClearResident
+#pragma kernel ReleaseResident
 #pragma kernel AllocateResident
-#pragma kernel Count
+#pragma kernel Count WF_COUNT_ONLY
+#pragma kernel InspectDensity
 #pragma kernel Prefix
 #pragma kernel Emit
 #pragma kernel HermiteCells
@@ -17,6 +24,10 @@
 #pragma kernel ContourVertices
 #pragma kernel CountContour WF_CONTOUR_COUNT
 #pragma kernel EmitContour
+#pragma kernel CountBoundaries WF_BOUNDARIES WF_COUNT_ONLY
+#pragma kernel EmitBoundaries WF_BOUNDARIES
+#pragma kernel CountContourBoundaries WF_BOUNDARIES WF_COUNT_ONLY WF_CONTOUR_COUNT
+#pragma kernel EmitContourBoundaries WF_BOUNDARIES
 
 #include "Packages/com.pidev.worldflow/Resources/wfNoiseFlow/NoiseFlowRegisterInterpreter.hlsl"
 #include "Packages/com.pidev.worldflow/Resources/wfTerrain3D/MarchingCubesInterpolation.hlsl"
@@ -28,10 +39,26 @@ struct Field
 {
     float4 pointValue; // xyz in base lattice units relative to first chunk, w signed density
     float4 weights, ids;
+    uint tint, tag;
 };
-RWStructuredBuffer<Field> _Values;
+float3 TintRGB(uint rgb) { return float3(rgb&255u,(rgb>>8)&255u,rgb>>16)/255.0; }
+uint PackTint(float3 color)
+{
+    uint3 rgb = uint3(round(saturate(color)*255.0));
+    return rgb.x | (rgb.y<<8) | (rgb.z<<16);
+}
+uint _MaterialBoundaryMode, _ColorBoundaryMode;
+#ifdef WF_BOUNDARIES
+    #define Count CountBoundaries
+    #define Emit EmitBoundaries
+    #define CountContour CountContourBoundaries
+    #define EmitContour EmitContourBoundaries
+#endif
+RWStructuredBuffer<uint> _Values;
+uint _FieldWords, _AttributeWords, _EdgeTags;
 uint _First, _Count;
 int3 _Grid, _RegionMin, _RegionSize;
+int3 _StorageMin, _StorageSize;
 int3 _NodeMin, _NodeSize;
 float3 _MinPosition, _Origin;
 float _Voxel, _Band;
@@ -40,11 +67,64 @@ int _ChunkSide;
 
 uint Index3(int3 p, int3 size) { return p.x + size.x*(p.y + size.y*p.z); }
 int3 Coord3(uint i, uint3 size) { return int3(i%size.x,(i/size.x)%size.y,i/(size.x*size.y)); }
-uint Address(int3 p) { return Index3(p+1,_Grid+3); }
+uint Address(int3 p) { return Index3(p-_StorageMin+1,_StorageSize+3); }
+uint CellAddress(int3 p) { return Index3(p-_StorageMin,_StorageSize); }
+int3 CellPosition(uint i) { return _StorageMin+Coord3(i,_StorageSize); }
 int3 NodePosition(uint id, int stepSize) { return _NodeMin + Coord3(_First+id,_NodeSize)*stepSize; }
 int3 Corner(uint id) { return int3(id&1,(id>>1)&1,(id>>2)&1); }
 float3 Local(float3 grid) { return _MinPosition + grid*_Voxel; }
-float Value(int3 p) { return _Values[Address(p)].pointValue.w; }
+// Only dual representatives have a non-lattice position. Four 8-bit IDs
+// fit in one word. Weight precision stays intact at exact material cuts.
+float Value(int3 p) { return asfloat(_Values[Address(p)*_FieldWords]); }
+float4 UnpackIds(uint ids) { return float4(ids&255,(ids>>8)&255,(ids>>16)&255,ids>>24); }
+Field ReadField(uint index)
+{
+    uint i = index*_FieldWords;
+    Field f;
+    f.pointValue = float4(_StorageMin+Coord3(index,_StorageSize+3)-1,asfloat(_Values[i]));
+    if (_FieldWords>_AttributeWords)
+        f.pointValue.xyz = asfloat(uint3(_Values[i+_AttributeWords],_Values[i+_AttributeWords+1],_Values[i+_AttributeWords+2]));
+    f.tint = 0xffffffu;
+    f.weights = float4(1,0,0,0);
+    f.ids = float4(0,1,2,3);
+    f.tag = 0;
+    if (_AttributeWords>1)
+    {
+        f.tint = _Values[i+1]&0xffffffu;
+        f.tag = _Values[i+1]>>24;
+    }
+    if (_AttributeWords>2)
+    {
+        f.ids = UnpackIds(_Values[i+2]);
+        f.weights = asfloat(uint4(_Values[i+3],_Values[i+4],_Values[i+5],_Values[i+6]));
+    }
+    return f;
+}
+// During a tagged bake the unused homogeneous coordinate travels with
+// each extracted vertex until UV export. Resident draws always keep w=1.
+float EdgeTags(Field a,Field b)
+{
+    if (_EdgeTags==0) return 1;
+    return a.pointValue.w>0 ? a.tag+(b.tag<<8) : b.tag+(a.tag<<8);
+}
+void WriteField(uint index,Field f)
+{
+    uint i = index*_FieldWords;
+    _Values[i] = asuint(f.pointValue.w);
+    if (_AttributeWords>1) _Values[i+1] = f.tint | (f.tag<<24);
+    if (_AttributeWords>2)
+    {
+        uint4 ids = uint4(f.ids);
+        _Values[i+2] = ids.x | (ids.y<<8) | (ids.z<<16) | (ids.w<<24);
+        _Values[i+3] = asuint(f.weights.x); _Values[i+4] = asuint(f.weights.y);
+        _Values[i+5] = asuint(f.weights.z); _Values[i+6] = asuint(f.weights.w);
+    }
+    if (_FieldWords>_AttributeWords)
+    {
+        i += _AttributeWords;
+        _Values[i] = asuint(f.pointValue.x); _Values[i+1] = asuint(f.pointValue.y); _Values[i+2] = asuint(f.pointValue.z);
+    }
+}
 float3 Gradient(int3 p)
 {
     p = clamp(p,0,_Grid);

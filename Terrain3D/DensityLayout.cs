@@ -31,6 +31,7 @@ namespace PiDev.WorldFlow.Terrain
         float voxel;
         DensityMode densityMode;
         bool densityOutput;
+        int densityChunkCount;
         DualContouringSettings contour;
         bool Dual => contour == null && densityMode == DensityMode.DualMarchingCubes;
         bool Transitions => contour == null && densityMode == DensityMode.OctreeMarchingCubesTransvoxel;
@@ -44,21 +45,61 @@ namespace PiDev.WorldFlow.Terrain
             contour = s as DualContouringSettings;
             var common = owner.commonSettings;
             if (s is DensityFieldSettings densitySettings) densityMode = densitySettings.meshingMode;
-            counts = s.chunkCounts;
             voxel = s.voxelSize;
-            n = Mathf.RoundToInt(s.chunkSize / voxel);
-            if (voxel <= 0 || n < 1 || !Mathf.Approximately(n * voxel, s.chunkSize) ||
-                counts.x < 1 || counts.y < 1 || counts.z < 1 || s.densityBand <= 0 || s.lodBaseDistance <= 0)
-                throw new ArgumentException("Density needs positive dimensions and an integral number of voxels per chunk.");
+            if (!(voxel>0 && s.chunkSize>0 && s.densityBand>0 && s.lodBaseDistance>0))
+                throw new ArgumentException("Density requires positive voxel and chunk sizes, density band and LOD distance.");
+            bool octree = Transitions || Dual || (contour != null &&
+                contour.meshingMode == DualContouringObject.MeshingMode.AdaptiveDualContouring);
+            float requested = s.chunkSize / voxel;
+            n = Math.Max(1,Mathf.RoundToInt(requested));
+            if (octree)
+            {
+                // Compare against the original ratio so fractional counts snap only once.
+                int upper = Mathf.NextPowerOfTwo(Math.Max(1,Mathf.CeilToInt(requested)));
+                int lower = Math.Max(1,upper/2);
+                n = requested-lower < upper-requested ? lower : upper;
+            }
+            float side = n*voxel;
+            if (!s.TryGetWindow(side,out var first,out counts))
+                throw new ArgumentException("Volume terrain requires positive domain dimensions.");
+            // Cull before allocating chunk metadata. Keep one touching chunk on
+            // exact boundaries to match the inclusive sphere test below.
+            if (RadiusWindow(common.meshGenerationRadius,out var clippedFirst,out var clippedLast))
+            {
+                var last = Vector3Int.Min(first+counts,clippedLast);
+                first = Vector3Int.Max(first,clippedFirst);
+                counts = last-first;
+                if (counts.x<=0 || counts.y<=0 || counts.z<=0)
+                {
+                    densityChunks.Clear();
+                    densityChunkCount=cellJobs=0;
+                    return;
+                }
+            }
+
+            bool RadiusWindow(float radius,out Vector3Int min,out Vector3Int max)
+            {
+                min=max=default;
+                if (!deferred || !float.IsFinite(radius)) return false;
+                var center=origin-s.chunkingOffset;
+                var extent=Vector3.one*Mathf.Abs(radius);
+                min=Vector3Int.CeilToInt((center-extent)/side)-Vector3Int.one;
+                max=Vector3Int.FloorToInt((center+extent)/side)+Vector3Int.one;
+                return true;
+            }
             grid = new Vector3Int(checked(n * counts.x), checked(n * counts.y), checked(n * counts.z));
-            firstVoxel = s.firstChunk * n;
+            firstVoxel = first * n;
             fieldMin = s.chunkingOffset + (Vector3)firstVoxel * voxel;
-            sampleSize = grid + Vector3Int.one * 3; // shared endpoint and centered gradient halo
-            samples = Volume(sampleSize);
-            Vector3 extent = (Vector3)grid * voxel;
-            bounds = new Bounds(fieldMin + extent * 0.5f, extent);
+            ConfigureDensityStorage();
+            Subdivision=1;
+            const int MaxOutputSide=64;
+            while (chunkBake && streamDensity && n/Subdivision>MaxOutputSide && n%(Subdivision*2)==0 &&
+                n/(Subdivision*2)%tileSide==0) Subdivision*=2;
+            bounds = s.terrainBounds;
+            clipVolume = !fieldMin.Equals(bounds.min) || !(fieldMin + (Vector3)grid * voxel).Equals(bounds.max);
             densityChunks.Clear();
-            int total = Volume(counts);
+            densityChunkCount = 0;
+            int total = deferred ? 0 : Volume(counts);
             if (lods == null || lods.Length != total)
             {
                 lods = new int[total];
@@ -66,33 +107,33 @@ namespace PiDev.WorldFlow.Terrain
             }
             Array.Clear(faceMasks, 0, total);
             maxLevel = 0;
-            if (Transitions || Dual || (contour != null &&
-                contour.meshingMode == DualContouringObject.MeshingMode.AdaptiveDualContouring))
+            if (octree)
             {
-                if (!Mathf.IsPowerOfTwo(n)) throw new ArgumentException("Octree chunks require a power-of-two voxel count per axis.");
-                while (maxLevel < common.maxLOD && (1 << maxLevel) < n) maxLevel++;
+                while (maxLevel < common.maxLOD && (1 << maxLevel) < tileSide) maxLevel++;
             }
             if (maxLevel > 0 && s.resolutionMap != null && !s.resolutionMap.isReadable)
                 throw new ArgumentException("Enable Read/Write on the density resolution map.");
+            if (deferred)
+            {
+                lodOrigin=origin;
+                lodRadius=common.meshGenerationRadius;
+                lodSpacing=s.lodBaseDistance;
+                lodTexture=s.resolutionMap;
+                ClearWindowLevels();
+                cellJobs=0;
+                densityChunkCount=EstimatedCount(counts);
+                return;
+            }
             float radius2 = common.meshGenerationRadius * common.meshGenerationRadius;
-            Vector3 chunkExtent = Vector3.one * s.chunkSize;
+            Vector3 chunkExtent = Vector3.one * side;
             for (int z = 0; z < counts.z; z++)
             for (int x = 0; x < counts.x; x++)
             {
-                int limit = maxLevel;
-                if (maxLevel > 0 && s.resolutionMap != null)
-                {
-                    var map = s.resolutionMap;
-                    float detail = 0;
-                    for (int v = z * map.height / counts.z; v < ((z+1)*map.height + counts.z-1)/counts.z; v++)
-                    for (int u = x * map.width / counts.x; u < ((x+1)*map.width + counts.x-1)/counts.x; u++)
-                        detail = Mathf.Max(detail, map.GetPixel(u,v).r);
-                    limit = Mathf.RoundToInt((1 - Mathf.Clamp01(detail)) * maxLevel);
-                }
+                int limit=ColumnLimit(s.resolutionMap,side,x,z);
                 for (int y = 0; y < counts.y; y++)
                 {
                     Vector3Int key = new(x,y,z);
-                    Vector3 center = fieldMin + (Vector3)key * s.chunkSize + chunkExtent * 0.5f;
+                    Vector3 center = fieldMin + (Vector3)key * side + chunkExtent * 0.5f;
                     float distance2 = new Bounds(center, chunkExtent).SqrDistance(origin);
                     int level = 0;
                     float distance = s.lodBaseDistance;
@@ -153,6 +194,72 @@ namespace PiDev.WorldFlow.Terrain
             ScheduleNode(Vector3Int.zero, Mathf.NextPowerOfTwo(Math.Max(counts.x, Math.Max(counts.y, counts.z))));
         }
 
+        int ColumnLimit(Texture2D resolution,float chunkSize,int x,int z)
+        {
+            int limit = maxLevel;
+            if (maxLevel > 0 && resolution != null)
+            {
+                var map = resolution;
+                float detail = 0;
+                float u0=(fieldMin.x+x*chunkSize-bounds.min.x)*map.width/bounds.size.x;
+                float v0=(fieldMin.z+z*chunkSize-bounds.min.z)*map.height/bounds.size.z;
+                int u1=Math.Min(map.width,Mathf.CeilToInt(u0+chunkSize*map.width/bounds.size.x));
+                int v1=Math.Min(map.height,Mathf.CeilToInt(v0+chunkSize*map.height/bounds.size.z));
+                for (int v=Math.Max(0,Mathf.FloorToInt(v0)); v<v1; v++)
+                for (int u=Math.Max(0,Mathf.FloorToInt(u0)); u<u1; u++)
+                    detail = Mathf.Max(detail, map.GetPixel(u,v).r);
+                limit = Mathf.RoundToInt((1 - Mathf.Clamp01(detail)) * maxLevel);
+            }
+            return limit;
+        }
+
+        static int EstimatedCount(Vector3Int size) =>
+            (int)Math.Min(int.MaxValue,(double)size.x*size.y*size.z);
+
+        Vector3 lodOrigin;
+        float lodRadius,lodSpacing;
+        Texture2D lodTexture;
+        readonly Dictionary<(Vector3Int,int),int> windowLevels=new();
+        readonly Dictionary<Vector2Int,int> columnLimits=new();
+
+        void ClearWindowLevels()
+        {
+            windowLevels.Clear();
+            columnLimits.Clear();
+        }
+
+        // At pass k the coarsest legal level is the minimum of the requested
+        // level and each neighbor's level at k-1 plus one. No refinement can
+        // propagate farther than maxLevel. Missing neighbors contribute nothing.
+        int WindowLevel(Vector3Int key,int pass=0)
+        {
+            if ((uint)key.x>=counts.x || (uint)key.y>=counts.y || (uint)key.z>=counts.z) return -1;
+            if (windowLevels.TryGetValue((key,pass),out int cached)) return cached;
+            float side=n*voxel;
+            var size=Vector3.one*side;
+            var center=fieldMin+(Vector3)key*side+size*.5f;
+            float d=new Bounds(center,size).SqrDistance(lodOrigin);
+            if (d>lodRadius*lodRadius) return -1;
+            var column=new Vector2Int(key.x,key.z);
+            if (!columnLimits.TryGetValue(column,out int limit))
+            {
+                limit=ColumnLimit(lodTexture,side,key.x,key.z);
+                columnLimits.Add(column,limit);
+            }
+            int level=0;
+            float distance=lodSpacing;
+            while (level<limit && d>=distance*distance) { ++level; distance*=2; }
+            if (pass>0 && level>1)
+                foreach (var direction in directions)
+                {
+                    int adjacent=WindowLevel(key+direction,pass-1);
+                    if (adjacent>=0) level=Math.Min(level,adjacent+1);
+                    if (level<=1) break;
+                }
+            windowLevels[(key,pass)]=level;
+            return level;
+        }
+
         // Coalesce complete same-LOD octets, keeping transition-bearing blocks separate
         // so their masks always describe a complete face.
         void ScheduleNode(Vector3Int key, int span)
@@ -161,7 +268,7 @@ namespace PiDev.WorldFlow.Terrain
             int index = ChunkIndex(key), level = lods[index];
             if (span > 1)
             {
-                bool merge = baking && !chunkBake && Transitions && level >= 0 && span <= (1 << level) &&
+                bool merge = !streamDensity && baking && !chunkBake && Transitions && level >= 0 && span <= (1 << level) &&
                     key.x+span <= counts.x && key.y+span <= counts.y && key.z+span <= counts.z;
                 for (int z = 0; merge && z < span; z++)
                 for (int y = 0; merge && y < span; y++)
@@ -179,18 +286,53 @@ namespace PiDev.WorldFlow.Terrain
                 }
             }
             if (level < 0) return;
+            int before = densityChunks.Count;
+            int width = checked(span*n);
+            ExpandTiles(key,Vector3Int.zero,width,width,densityChunks);
+            if (densityChunks.Count > before) ++densityChunkCount;
+        }
+
+        void ExpandTiles(Vector3Int key,Vector3Int first,int width,int sideLength,List<DensityChunk> destination)
+        {
+            int level=deferred ? WindowLevel(key,Transitions ? maxLevel : 0) : lods[ChunkIndex(key)];
             int stride = Transitions ? 1 << level : 1;
-            int side = checked(span*n)/stride;
-            Vector3Int size = Vector3Int.one * side;
-            if (Dual)
-                for (int axis = 0; axis < 3; axis++)
-                    if (key[axis]+1 == counts[axis]) size[axis]++;
-            int jobs = Volume(size);
-            for (int bits = faceMasks[index]; bits != 0; bits &= bits-1)
-                jobs = checked(jobs + side*side);
-            densityChunks.Add(new DensityChunk { start = key*n, stride = stride, size = size,
-                side = side, faces = faceMasks[index], first = cellJobs, count = jobs });
-            cellJobs = checked(cellJobs + jobs);
+            int maskBits=deferred ? 0 : faceMasks[ChunkIndex(key)];
+            if (deferred && Transitions && level>0)
+                for (int face=0;face<directions.Length;face++)
+                    if (WindowLevel(key+directions[face],maxLevel)==level-1) maskBits|=1<<face;
+            int step = streamDensity ? tileSide : width;
+            for (int z=first.z; z<first.z+sideLength; z+=step)
+            for (int y=first.y; y<first.y+sideLength; y+=step)
+            for (int x=first.x; x<first.x+sideLength; x+=step)
+            {
+                var offset = new Vector3Int(x,y,z);
+                var start = key*n+offset;
+                var cells = Vector3Int.Min(Vector3Int.one*step,Vector3Int.one*width-offset);
+                if (streamDensity && clipVolume)
+                {
+                    // A dual edge may reference a leaf on the negative side.
+                    int reach = Dual || contour != null ? 1 << maxLevel : 0;
+                    var min = fieldMin + (Vector3)(start-Vector3Int.one*reach)*voxel;
+                    var max = fieldMin + (Vector3)(start+cells)*voxel;
+                    if (min.x > bounds.max.x || min.y > bounds.max.y || min.z > bounds.max.z ||
+                        max.x < bounds.min.x || max.y < bounds.min.y || max.z < bounds.min.z) continue;
+                }
+                var size = cells/stride;
+                int faces = maskBits;
+                for (int axis=0; axis<3; ++axis)
+                {
+                    if (offset[axis] != 0) faces &= ~(1 << (2*axis));
+                    if (offset[axis]+cells[axis] != width) faces &= ~(2 << (2*axis));
+                    if (Dual && start[axis]+cells[axis] == grid[axis]) size[axis]++;
+                }
+                int side = step/stride;
+                int jobs = Volume(size);
+                for (int bits = faces; bits != 0; bits &= bits-1)
+                    jobs = checked(jobs + side*side);
+                destination.Add(new DensityChunk { start = start, stride = stride, size = size,
+                    side = side, faces = faces, first = cellJobs, count = jobs });
+                if (!streamDensity) cellJobs = checked(cellJobs + jobs);
+            }
         }
     }
 }

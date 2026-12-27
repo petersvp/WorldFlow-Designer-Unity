@@ -21,7 +21,13 @@ namespace PiDev.WorldFlow.Noise.Graph
         public NFLGraph Graph => graph;
         public string NodeId => nodeId;
 
-        public void InvalidateProgram() => ReleaseProgram();
+        public int Revision { get; private set; }
+
+        public void InvalidateProgram()
+        {
+            ++Revision;
+            ReleaseProgram();
+        }
 
         /// <summary>Bind the cached interpreter for a custom sampling kernel. Dispatch at most the
         /// returned number of invocations per batch, restarting register indices at zero each time.
@@ -39,7 +45,7 @@ namespace PiDev.WorldFlow.Noise.Graph
         public void SetSource(NFLGraph sourceGraph, string sourceNodeId)
         {
             if (graph == sourceGraph && string.Equals(nodeId, sourceNodeId, StringComparison.Ordinal)) return;
-            ReleaseProgram();
+            InvalidateProgram();
             graph = sourceGraph;
             nodeId = sourceNodeId;
         }

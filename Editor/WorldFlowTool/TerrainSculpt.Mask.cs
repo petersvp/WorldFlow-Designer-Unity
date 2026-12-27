@@ -1,0 +1,101 @@
+using System;
+using PiDev.WorldFlow.Noise.Graph;
+using PiDev.WorldFlow.Terrain;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace PiDev.WorldFlow.Editor
+{
+    static partial class TerrainSculpt
+    {
+        const int ImageResolution=512, NoiseResolution=48;
+        static Texture2D maskImage;
+        static NFLGraphNodeResult maskGraph;
+        static float[] maskSamples;
+        static int maskSide,maskRevision;
+        static uint maskVersion;
+        static bool maskAlpha, maskVolume;
+        static float maskScale;
+
+        static void ClearMask()
+        {
+            maskImage=null;
+            maskGraph=null;
+            maskSamples=null;
+        }
+
+        // Snapshot a GPU-only source once per brush change. Dragging and subsequent
+        // terrain rebuilds do not depend on texture readability or graph execution.
+        static Func<Vector3,float> Mask(TerrainBrush input)
+        {
+            var graph=input.graph;
+            var image=input.texture;
+            if (graph==null && image==null) return null;
+            bool noise=graph!=null;
+            float scale=noise && graph.Graph!=null ? graph.Graph.scale : 1;
+            if (maskSamples!=null && maskImage==image && maskGraph==graph && maskAlpha==input.alpha &&
+                (noise ? maskRevision==graph.Revision && scale==maskScale : maskVersion==image.updateCount))
+                return SampleMask;
+
+            int side=noise ? NoiseResolution : ImageResolution;
+            var rt=noise ? NFLGraphNodeResult.Create3DTarget(side,side,side) :
+                RenderTexture.GetTemporary(side,side,0,RenderTextureFormat.ARGBFloat,RenderTextureReadWrite.Linear);
+            var active=RenderTexture.active;
+            try
+            {
+                if (noise)
+                {
+                    if (!graph.Render3D(rt,Vector3.zero,Vector3.one*(2*scale),Vector3.zero))
+                        throw new InvalidOperationException("The selected NoiseFlow brush could not render.");
+                }
+                else Graphics.Blit(image,rt);
+                var read=AsyncGPUReadback.Request(rt);
+                read.WaitForCompletion();
+                if (read.hasError) throw new InvalidOperationException("Could not read the brush mask.");
+                bool red=noise || image.format==TextureFormat.R16;
+                int depth=noise ? side : 1;
+                var values=new float[side*side*depth];
+                for (int slice=0;slice<read.layerCount;slice++)
+                {
+                    var pixels=read.GetData<Color>(slice);
+                    for (int i=0;i<pixels.Length;i++)
+                    {
+                        var c=pixels[i];
+                        values[slice*pixels.Length+i]=Mathf.Clamp01(red ? c.r : input.alpha ? c.a : c.grayscale);
+                    }
+                }
+                maskSamples=values;
+                maskSide=side;
+                maskVolume=noise;
+                maskGraph=graph;
+                maskImage=image;
+                maskAlpha=input.alpha;
+                maskScale=scale;
+                if (noise) maskRevision=graph.Revision;
+                else maskVersion=image.updateCount;
+                return SampleMask;
+            }
+            finally
+            {
+                RenderTexture.active=active;
+                if (noise) UnityEngine.Object.DestroyImmediate(rt);
+                else RenderTexture.ReleaseTemporary(rt);
+            }
+        }
+
+        static float SampleMask(Vector3 q)
+        {
+            bool volume=maskVolume;
+            float x=Pixel(q.x),y=Pixel(volume ? q.y : q.z),z=volume ? Pixel(q.z) : 0;
+            int ix=(int)x,iy=(int)y,iz=(int)z;
+            int dx=ix+1<maskSide ? 1 : 0,dy=iy+1<maskSide ? maskSide : 0;
+            int index=ix+maskSide*(iy+maskSide*iz);
+            float Slice(int p) => Mathf.Lerp(
+                Mathf.Lerp(maskSamples[p],maskSamples[p+dx],x-ix),
+                Mathf.Lerp(maskSamples[p+dy],maskSamples[p+dy+dx],x-ix),y-iy);
+            return volume && iz+1<maskSide ? Mathf.Lerp(Slice(index),Slice(index+maskSide*maskSide),z-iz) : Slice(index);
+        }
+
+        static float Pixel(float x) => Mathf.Clamp((x+1)*.5f*maskSide-.5f,0,maskSide-1);
+    }
+}

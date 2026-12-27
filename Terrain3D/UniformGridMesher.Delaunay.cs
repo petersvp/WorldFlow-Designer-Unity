@@ -15,7 +15,7 @@ namespace PiDev.WorldFlow.Terrain
             {
                 tin.dataBase = patch.vertexBase - offset;
                 int first = tin.output.Count;
-                tin.Refine(patch);
+                Finish(tin.Refine(patch, this));
                 for (int i=first; i<tin.output.Count; ++i) tin.output[i] -= tin.dataBase;
                 offset += (patch.cells.x+1)*(patch.cells.y+1);
             }
@@ -27,6 +27,7 @@ namespace PiDev.WorldFlow.Terrain
         class DelaunayBake : IDisposable
         {
             struct Candidate { public int index; public float error; }
+            const string CandidateKernel = "FindCandidate";
             const int FaceStride = sizeof(int) * 3;
             const int CandidateStride = sizeof(int) + sizeof(float);
             readonly Vertex[] data;
@@ -53,7 +54,7 @@ namespace PiDev.WorldFlow.Terrain
                 this.limit = limit;
                 search = Resources.Load<ComputeShader>("wfTerrain/Delaunay");
                 if (search == null) throw new InvalidOperationException("Missing wfTerrain/Delaunay.");
-                kernel = search.FindKernel("FindCandidate");
+                kernel = search.FindKernel(CandidateKernel);
                 search.SetBuffer(kernel, "_Vertices", buffer);
                 search.SetVector("_Circle", circle);
             }
@@ -64,7 +65,7 @@ namespace PiDev.WorldFlow.Terrain
                 search.SetFloat("_BiomeError", error);
             }
 
-            public void Refine(Chunk chunk)
+            public IEnumerable<int> Refine(Chunk chunk, TerrainMesher mesher)
             {
                 edges.Clear();
                 inserted.Clear();
@@ -108,10 +109,10 @@ namespace PiDev.WorldFlow.Terrain
                     {
                         int n = Math.Min(capacity, batch.Count - first);
                         faces.SetData(batch, first, 0, n);
-                        search.Dispatch(kernel, n, 1, 1);
-                        results.GetData(candidates, 0, 0, n);
+                        mesher.Submit(search, kernel, n, kernelName: CandidateKernel);
+                        foreach (var wait in mesher.Readback(results,candidates,n,CandidateStride)) yield return wait;
                         for (int i = 0; i < n; ++i)
-                            if (candidates[i].error > limit)
+                            if (candidates[i].error > limit && candidates[i].error > mesher.DelaunayLimit(data[candidates[i].index-dataBase],limit))
                                 queue.Add((candidates[i].error, candidates[i].index, batch[first+i]));
                     }
                     queue.Sort((x,y) => x.error != y.error ? y.error.CompareTo(x.error) : x.index.CompareTo(y.index));

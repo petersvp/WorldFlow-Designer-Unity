@@ -43,7 +43,7 @@ namespace PiDev.WorldFlow.Terrain
                     kernel = noiseBiome;
                     batch = graph.biomeMap.BindSamples(shader, kernel, Math.Min(sampleCount, MaxDispatch), out int node);
                     shader.SetInt("_Node", node);
-                    shader.SetFloat("_Frequency", graph.planeScale);
+                    shader.SetFloat("_Frequency", graph.planeScale * graph.biomeMap.Graph.scale);
                     shader.SetVector("_Offset", graph.dataOffset);
                 }
                 else if (layer is ImageHeightfieldLayer imageLayer && imageLayer.biomeMap != null)
@@ -51,8 +51,8 @@ namespace PiDev.WorldFlow.Terrain
                     if (imageLayer.biomeMap.dimension != TextureDimension.Tex2D)
                         throw new ArgumentException($"Expected a 2D biome map on {layer.name}.");
                     kernel = imageBiome;
-                    var box = imageLayer.imageBounds;
-                    shader.SetVector("_ImageRect", new Vector4(box.min.x, box.min.z, box.size.x, box.size.z));
+                    shader.SetInt("_ImageAlpha",imageLayer.channel == ImageHeightfieldLayer.Channel.Alpha ? 1 : 0);
+                    SetImageProjection(layersOwner.transform, imageLayer.transform, imageLayer.imageBounds, true);
                     shader.SetTexture(kernel, "_Image", imageLayer.heightmap);
                     shader.SetTexture(kernel, "_BiomeImage", imageLayer.biomeMap);
                 }
@@ -113,7 +113,7 @@ namespace PiDev.WorldFlow.Terrain
 
         int SlotKernel(string name, bool triangles = false)
         {
-            int k = shader.FindKernel(name);
+            int k = ResolveKernel(name);
             shader.SetBuffer(k, "_Chunks", descriptors);
             shader.SetBuffer(k, "_SlotArgs", slotArgs);
             if (triangles)
@@ -206,7 +206,7 @@ namespace PiDev.WorldFlow.Terrain
                 if (arrays[i] != null) block.SetTexture("_WfTextureArray" + (i-first), arrays[i]);
         }
 
-        public static void BindBaked(MeshRenderer renderer, TerrainCommonSettings settings)
+        public static void BindBaked(MeshRenderer renderer, TerrainCommonSettings settings, Texture2D displacement = null)
         {
             var block = new MaterialPropertyBlock();
             int count = settings.materialMode == MeshingMaterialMode.MaterialSlots ? settings.materials.Count : 1;
@@ -216,6 +216,8 @@ namespace PiDev.WorldFlow.Terrain
             for (int i = 0; i < count; ++i)
             {
                 renderer.GetPropertyBlock(block, i);
+                block.SetInteger("_WfHeightWidth",displacement != null ? displacement.width : 0);
+                block.SetTexture("_WfHeightNormal",displacement != null ? displacement : Texture2D.blackTexture);
                 block.SetInteger("_WfVolume", volume ? 1 : 0);
                 BindArrays(settings, block, i);
                 renderer.SetPropertyBlock(block, i);

@@ -32,6 +32,15 @@ namespace PiDev.WorldFlow.Editor.UI
             return style;
         }
 
+        // Auto-sized overlay containers must measure the controls themselves.
+        public void BeginLayout()
+        {
+            BackgroundStyle.padding.left = BackgroundStyle.padding.right = Mathf.RoundToInt(HorizontalPadding);
+            GUILayout.BeginHorizontal(BackgroundStyle, GUILayout.Height(Height));
+        }
+
+        public void EndLayout() => GUILayout.EndHorizontal();
+
         public void Begin(Rect rect)
         {
             BackgroundStyle.padding.left = Mathf.RoundToInt(HorizontalPadding);

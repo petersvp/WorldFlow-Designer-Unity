@@ -11,7 +11,7 @@ namespace PiDev.WorldFlow.Terrain
         // vertex array. The connectivity kernels only read that second layout.
         void BuildContour(TerrainFieldObject owner)
         {
-            int cells = Volume(grid);
+            int cells = Volume(storageSize);
             Reserve(ref contourNodes,cells,VertexStride);
             int side = 1 << maxLevel;
             shader.SetInt("_MaxSide",side);
@@ -23,7 +23,7 @@ namespace PiDev.WorldFlow.Terrain
                 if (!(layer is HermiteLayerBase h) ||
                     h.blendMode != DualContouringObject.LayerBlendMode.MergeConstraints ||
                     h.constraintWeight <= 0) continue;
-                Reserve(ref dualField,samples,FieldStride);
+                Reserve(ref dualField,checked(samples*fieldWords),FieldStride);
                 foreach (var r in nodeRegions)
                     EvaluateDensity(owner,dualField,r.min-Vector3Int.one,r.size+Vector3Int.one*3,h);
                 shader.SetFloat("_ConstraintWeight",h.alpha*h.constraintWeight);
@@ -31,8 +31,7 @@ namespace PiDev.WorldFlow.Terrain
             }
             if (maxLevel > 0)
             {
-                Reserve(ref levelsBuffer,lods.Length,sizeof(int));
-                levelsBuffer.SetData(lods);
+                UploadLevels();
                 int collapse = NodeKernel("CollapseHermite",field);
                 shader.SetBuffer(collapse,"_Lods",levelsBuffer);
                 for (int step=2; step<=side; step*=2)
@@ -45,7 +44,7 @@ namespace PiDev.WorldFlow.Terrain
 
             int NodeKernel(string name, ComputeBuffer source)
             {
-                int k = shader.FindKernel(name);
+                int k = ResolveKernel(name);
                 shader.SetBuffer(k,"_Values",source);
                 shader.SetBuffer(k,"_Cells",contourNodes);
                 return k;

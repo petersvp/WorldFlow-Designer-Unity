@@ -49,6 +49,8 @@ void FindCandidate(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         if (_HasBiomes != 0)
         {
             Vertex a0 = _Vertices[f.x], b0 = _Vertices[f.y], c0 = _Vertices[f.z], v0 = _Vertices[i];
+            float3 rgb = (HeightTint(a0)*(area-u-v)+HeightTint(b0)*u+HeightTint(c0)*v)/area;
+            if (any(abs(rgb-HeightTint(v0)) > _BiomeError)) error = asfloat(0x7f800000u);
             [loop] for (int key=0; key<16; ++key)
             {
                 float predicted = (WeightOf(a0,key)*(area-u-v) + WeightOf(b0,key)*u + WeightOf(c0,key)*v)/area;

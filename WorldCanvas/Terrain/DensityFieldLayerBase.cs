@@ -8,6 +8,8 @@ namespace PiDev.WorldFlow.Terrain
     {
         [Tooltip("Material supplied by this layer when it has no biome map. Use -1 to preserve existing weights.")]
         public int materialId = -1;
+        [ColorUsage(false), Tooltip("Surface tint contributed by this layer. White preserves the material color.")]
+        public Color surfaceTint = Color.white;
         [Tooltip("RedBlend interpolates the first two IDs. RGBAWeights maps normalized channels to the four IDs.")]
         public HeightfieldLayerBase.BiomeChannels biomeChannels = new() { green = 1, blue = 2, alpha = 3 };
 
