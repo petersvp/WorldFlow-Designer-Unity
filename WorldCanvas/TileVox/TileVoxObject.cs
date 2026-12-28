@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 using PiDev.WorldFlow.Core;
+using PiDev.WorldFlow.Terrain;
 
 namespace PiDev.WorldFlow.TileVox
 {
@@ -33,6 +34,7 @@ namespace PiDev.WorldFlow.TileVox
 
         public IEnumerable<int> BakeChunks(Camera camera)
         {
+            if (ChunkDebug.Enabled) ChunkDebug.Log(this,"TileVox mesher start");
             if (tileMap == null || chunkSize <= 0) yield break;
             var cells = new Dictionary<Vector3Int,Tile>();
             var layers = GetComponentsInChildren<PaintTileVoxLayer>();
@@ -55,6 +57,7 @@ namespace PiDev.WorldFlow.TileVox
                 list.Add(p);
             }
             var keys = new List<Vector3Int>(chunks.Keys);
+            if (ChunkDebug.Enabled) ChunkDebug.Keys(this,"TileVox requested",keys);
             var dimensions = tileMap.bounds.size;
             if (camera != null)
             {
@@ -76,6 +79,7 @@ namespace PiDev.WorldFlow.TileVox
             }
             foreach (var key in keys)
             {
+                if (ChunkDebug.Enabled) ChunkDebug.Log(this,$"TileVox meshing C({key.x},{key.y},{key.z})");
                 var positions=new List<Vector3>();
                 var normals=new List<Vector3>();
                 var tangents=new List<Vector4>();

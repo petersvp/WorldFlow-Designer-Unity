@@ -21,17 +21,18 @@ bool InsideRadius(Chunk c, uint2 p)
     return dot(v, v) <= _Circle.z;
 }
 Texture2D<float4> _LodMap;
-uint _LodLevels;
+uint _LodLevels, _BaseLod;
 float4 _LodRect;
 bool FarEnough(Chunk c, uint2 p, uint size)
 {
     float2 xz = GridXZ(c.start + int2(p));
     float2 uv = (xz-_LodRect.xy)/_LodRect.zw;
-    float detail = saturate(_LodMap.SampleLevel(sampler_linear_clamp,uv,0).r);
-    if (size > (1u << (uint)round((1-detail)*_LodLevels))) return false;
-    float2 v = xz - _Origin.xz;
-    float threshold = _Distance * size * 0.5;
-    return dot(v, v) >= threshold * threshold;
+    float detail = all(uv>=0) && all(uv<=1) ? _LodMap.SampleLevel(sampler_linear_clamp,uv,0).r : 0;
+    float distanceXZ=length(xz-_Origin.xz);
+    float extra=distanceXZ<_Distance ? 0 : 1+floor(log2(max(1.0,distanceXZ/_Distance)));
+    float level=min((float)_LodLevels,_BaseLod+extra);
+    level=round(lerp(level,detail>0 ? 0.0 : (float)_LodLevels,abs(detail)));
+    return size<=(1u<<(uint)level);
 }
 
 [numthreads(GRID_THREADS,1,1)]

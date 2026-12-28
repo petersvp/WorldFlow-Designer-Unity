@@ -90,16 +90,32 @@ namespace PiDev.WorldFlow.Noise
                 StringComparer.OrdinalIgnoreCase.GetHashCode(output ?? string.Empty);
         }
 
-        public static NFLGraphRegisterBytecode Compile(NFLGraph graph)
+        public static NFLGraphRegisterBytecode Compile(NFLGraph graph) => CompilePrograms(graph,null);
+
+        // A terrain batch can consume named outputs from several graphs.
+        // Each entry starts a fresh register file and shares the instruction buffers.
+        internal static NFLGraphRegisterBytecode CompileOutputs(IReadOnlyList<Graph.NFLGraphNodeResult> outputs)
+            => CompilePrograms(null,outputs);
+
+        static NFLGraphRegisterBytecode CompilePrograms(NFLGraph graph,IReadOnlyList<Graph.NFLGraphNodeResult> outputs)
         {
             var state = new CompileState();
-            if (graph == null)
+            if (outputs==null && graph == null)
                 return new NFLGraphRegisterBytecode(Array.Empty<Vector4>(), Array.Empty<Vector4>(),
                     Array.Empty<uint>(), Array.Empty<Vector4>(), new[] { "Graph is null." }, 1);
 
             var ports = new List<Port>();
-            for (int nodeIndex = 0; nodeIndex < graph.NodeCount; nodeIndex++)
+            int count=outputs==null ? graph.NodeCount : outputs.Count;
+            for (int programIndex=0;programIndex<count;programIndex++)
             {
+                int nodeIndex=programIndex;
+                if (outputs!=null)
+                {
+                    var result=outputs[programIndex];
+                    graph=result.Graph;
+                    nodeIndex=graph.FindNodeIndex(result.NodeId);
+                    if (nodeIndex<0) throw new ArgumentException($"Missing NoiseFlow output on {result.name}.");
+                }
                 int instructionStart = state.instructions.Count;
                 int operandStart = state.operands.Count;
                 state.nextRegister = 0u;

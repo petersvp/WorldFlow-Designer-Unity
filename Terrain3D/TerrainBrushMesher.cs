@@ -67,16 +67,8 @@ namespace PiDev.WorldFlow.Terrain
             brushTable.SetData(pageTable);
         }
 
-        void ApplyPaint(SculptVolume data,Transform terrain,Transform layer,bool surface,
-            ComputeBuffer target=null,int total=0,Bounds? region=null)
+        void SelectSculptPages(SculptVolume data,Matrix4x4 grid,Bounds? region)
         {
-            bool volume=target!=null;
-            bool palette=data.HasMaterials && materialMode!=MeshingMaterialMode.SingleMaterial;
-            if (data.IsEmpty || (!volume && !(surface ? data.HasColor || palette : data.HasShape))) return;
-            if (surface && data.HasColor) paintedTint=true;
-            if (palette || (surface && data.HasColor)) hasBiomes=true;
-            var grid=data.ToGrid*layer.worldToLocalMatrix*terrain.localToWorldMatrix;
-            if (!volume) grid.SetRow(1,Vector4.zero);
             var min=Vector3Int.zero;
             var max=Vector3Int.zero;
             if (region.HasValue)
@@ -91,6 +83,19 @@ namespace PiDev.WorldFlow.Terrain
                 max=Vector3Int.FloorToInt((center+extent+Vector3.one)/SculptVolume.Side);
             }
             data.SelectPages(visiblePages,region.HasValue,min,max);
+        }
+
+        void ApplyPaint(SculptVolume data,Transform terrain,Transform layer,bool surface,
+            ComputeBuffer target=null,int total=0,Bounds? region=null)
+        {
+            bool volume=target!=null;
+            bool palette=data.HasMaterials && materialMode!=MeshingMaterialMode.SingleMaterial;
+            if (data.IsEmpty || (!volume && !(surface ? data.HasColor || palette : data.HasShape))) return;
+            if (surface && data.HasColor) paintedTint=true;
+            if (palette || (surface && data.HasColor)) hasBiomes=true;
+            var grid=data.ToGrid*layer.worldToLocalMatrix*terrain.localToWorldMatrix;
+            if (!volume) grid.SetRow(1,Vector4.zero);
+            SelectSculptPages(data,grid,region);
             if (visiblePages.Count==0) return;
             int kernel=ResolveKernel(volume ? "SculptVolume" : surface ? "SculptSurface" : "SculptHeight");
             shader.SetMatrix("_SculptGrid",grid);

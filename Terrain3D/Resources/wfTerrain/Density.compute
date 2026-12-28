@@ -1,4 +1,13 @@
 #pragma kernel InitField
+#pragma kernel ProgramField WF_FIELD_PROGRAM
+#pragma kernel BrushField
+#pragma kernel GraphProgramField WF_FIELD_PROGRAM WF_GRAPH_PROGRAM
+#pragma kernel ProgramMesh WF_FIELD_PROGRAM WF_TILE
+#pragma kernel BoundaryMesh WF_FIELD_PROGRAM WF_TILE WF_TILE_PALETTE WF_BOUNDARIES
+#pragma kernel GraphBoundaryMesh WF_FIELD_PROGRAM WF_TILE WF_TILE_PALETTE WF_BOUNDARIES WF_GRAPH_PROGRAM
+#pragma kernel PaletteMesh WF_FIELD_PROGRAM WF_TILE WF_TILE_PALETTE
+#pragma kernel GraphPaletteMesh WF_FIELD_PROGRAM WF_TILE WF_TILE_PALETTE WF_GRAPH_PROGRAM
+#pragma kernel GraphProgramMesh WF_FIELD_PROGRAM WF_TILE WF_GRAPH_PROGRAM
 #pragma kernel ImageField
 #pragma kernel GraphField
 #pragma kernel SampleColumns
@@ -20,7 +29,7 @@
 #pragma kernel Emit
 #pragma kernel HermiteCells
 #pragma kernel MergeHermite
-#pragma kernel CollapseHermite
+#pragma kernel ReduceHermite WF_DC_REDUCE
 #pragma kernel ContourVertices
 #pragma kernel CountContour WF_CONTOUR_COUNT
 #pragma kernel EmitContour
@@ -75,10 +84,46 @@ int3 Corner(uint id) { return int3(id&1,(id>>1)&1,(id>>2)&1); }
 float3 Local(float3 grid) { return _MinPosition + grid*_Voxel; }
 // Only dual representatives have a non-lattice position. Four 8-bit IDs
 // fit in one word. Weight precision stays intact at exact material cuts.
+#ifdef WF_TILE
+// Seven words per palette sample, including 4 full precision weights.
+// A 7^3 tile plus halo fits in 28,012 bytes of shared memory.
+#ifdef WF_TILE_PALETTE
+#define TILE_SIDE 7
+#else
+#define TILE_SIDE 8
+#endif
+#define TILE_PITCH (TILE_SIDE+3)
+#define TILE_SAMPLES (TILE_PITCH*TILE_PITCH*TILE_PITCH)
+groupshared uint2 tileValues[TILE_SAMPLES];
+#ifdef WF_TILE_PALETTE
+groupshared uint tileIds[TILE_SAMPLES];
+groupshared float4 tileWeights[TILE_SAMPLES];
+#endif
+groupshared int3 tileMin;
+uint2 TileValue(int3 p) { return tileValues[Index3(p-tileMin,int3(TILE_PITCH,TILE_PITCH,TILE_PITCH))]; }
+float Value(int3 p) { return asfloat(TileValue(p).x); }
+#else
 float Value(int3 p) { return asfloat(_Values[Address(p)*_FieldWords]); }
+#endif
 float4 UnpackIds(uint ids) { return float4(ids&255,(ids>>8)&255,(ids>>16)&255,ids>>24); }
 Field ReadField(uint index)
 {
+#ifdef WF_TILE
+    int3 p=_StorageMin+Coord3(index,_StorageSize+3)-1;
+    uint2 data=TileValue(p);
+    Field f=(Field)0;
+    f.pointValue=float4(p,asfloat(data.x));
+    f.tint=data.y&0xffffffu;
+    f.tag=data.y>>24;
+    f.weights=float4(1,0,0,0);
+    f.ids=float4(0,1,2,3);
+#ifdef WF_TILE_PALETTE
+    uint slot=Index3(p-tileMin,int3(TILE_PITCH,TILE_PITCH,TILE_PITCH));
+    f.ids=UnpackIds(tileIds[slot]);
+    f.weights=tileWeights[slot];
+#endif
+    return f;
+#else
     uint i = index*_FieldWords;
     Field f;
     f.pointValue = float4(_StorageMin+Coord3(index,_StorageSize+3)-1,asfloat(_Values[i]));
@@ -99,6 +144,7 @@ Field ReadField(uint index)
         f.weights = asfloat(uint4(_Values[i+3],_Values[i+4],_Values[i+5],_Values[i+6]));
     }
     return f;
+#endif
 }
 // During a tagged bake the unused homogeneous coordinate travels with
 // each extracted vertex until UV export. Resident draws always keep w=1.
@@ -133,6 +179,10 @@ float3 Gradient(int3 p)
 }
 
 #include "DensityField.hlsl"
+#include "BrushShapes.hlsl"
 #include "DualMarchingCubes.hlsl"
 #include "DensityExtraction.hlsl"
 #include "DualContouring.hlsl"
+#ifdef WF_FIELD_PROGRAM
+#include "DensityProgram.hlsl"
+#endif

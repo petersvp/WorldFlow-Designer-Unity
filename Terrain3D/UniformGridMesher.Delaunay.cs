@@ -112,7 +112,7 @@ namespace PiDev.WorldFlow.Terrain
                         mesher.Submit(search, kernel, n, kernelName: CandidateKernel);
                         foreach (var wait in mesher.Readback(results,candidates,n,CandidateStride)) yield return wait;
                         for (int i = 0; i < n; ++i)
-                            if (candidates[i].error > limit && candidates[i].error > mesher.DelaunayLimit(data[candidates[i].index-dataBase],limit))
+                            if (candidates[i].error > limit/(1<<mesher.baseLod) && candidates[i].error > mesher.DelaunayLimit(data[candidates[i].index-dataBase],limit))
                                 queue.Add((candidates[i].error, candidates[i].index, batch[first+i]));
                     }
                     queue.Sort((x,y) => x.error != y.error ? y.error.CompareTo(x.error) : x.index.CompareTo(y.index));

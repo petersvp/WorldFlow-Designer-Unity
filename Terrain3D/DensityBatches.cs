@@ -64,7 +64,7 @@ namespace PiDev.WorldFlow.Terrain
             storageSize = size;
             sampleSize = size + Vector3Int.one*SamplePadding;
             samples = Volume(sampleSize);
-            Reserve(ref field,checked(samples*fieldWords),FieldStride);
+            if (!deferred) Reserve(ref field,checked(samples*fieldWords),FieldStride);
             Reserve(ref blocks,jobs.Count,BlockStride);
             blocks.SetData(jobs);
             SetTriple("_StorageMin",low);
@@ -183,6 +183,7 @@ namespace PiDev.WorldFlow.Terrain
                 foreach (var step in FlushWindow()) yield return step;
             IEnumerable<int> FlushWindow()
             {
+                if (!FullChunkBake) scheduled=densityRebuilt;
                 PrioritizeDensity();
                 foreach (var step in RunDensityBatches(assign,null,worker)) yield return step;
                 bakeJobs.Clear();
@@ -236,6 +237,7 @@ namespace PiDev.WorldFlow.Terrain
         {
             var owner = batchOwner;
             if (owner == null) throw new InvalidOperationException("Missing terrain batch owner.");
+            if (ChunkDebug.Enabled) ChunkDebug.Keys(owner,"Volume requested window",DensityKeys(bakeJobs),this);
             var pieces = assign!=null && worker==null ? new ChunkSurface() : null;
             Vertex[] stream = null;
             bool anyGeometry = false;
@@ -278,10 +280,23 @@ namespace PiDev.WorldFlow.Terrain
                 nodeRegions.Clear();
                 nodeRegions.Add(region);
                 shader.SetInt("_DualPass",0);
-                EvaluateDensity(owner,field,storageMin-Vector3Int.one,sampleSize);
                 indexCount = vertexCount = 0;
                 retrySmallerBatch=false;
-                foreach (var wait in ExtractWindow(owner)) yield return wait;
+                int beforeMesh=DispatchCount;
+                bool fused=TryProgramMesh(owner);
+                if (fused)
+                {
+                    if (ChunkDebug.Enabled) ChunkDebug.Keys(owner,$"Fused volume meshing • {DispatchCount-beforeMesh} dispatch(es)",DensityKeys(batchJobs),this);
+                    foreach (var wait in ReadCommands(countsReadback,CommandWords)) yield return wait;
+                    fused=countsReadback[0]<=programCapacity;
+                    if (fused) indexCount=vertexCount=(int)countsReadback[0];
+                }
+                if (!fused)
+                {
+                    if (deferred) Reserve(ref field,checked(samples*fieldWords),FieldStride);
+                    EvaluateBatch(owner);
+                    foreach (var wait in ExtractWindow(owner)) yield return wait;
+                }
                 if (retrySmallerBatch)
                 {
                     batchLimit=batchJobs.Count/2;

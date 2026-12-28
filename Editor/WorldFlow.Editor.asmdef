@@ -7,7 +7,8 @@
         "GUID:e43142fc3fec6554980dde6126631f1d",
         "Unity.RenderPipelines.Universal.Runtime",
         "PiDev.NodeGraph",
-        "PiDev.NodeGraph.Editor"
+        "PiDev.NodeGraph.Editor",
+        "PiDev.WorldFlow.VectorText.Editor"
     ],
     "includePlatforms": ["Editor"],
     "excludePlatforms": [],

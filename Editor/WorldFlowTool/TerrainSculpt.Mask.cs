@@ -1,6 +1,7 @@
 using System;
 using PiDev.WorldFlow.Noise.Graph;
 using PiDev.WorldFlow.Terrain;
+using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -16,12 +17,15 @@ namespace PiDev.WorldFlow.Editor
         static uint maskVersion;
         static bool maskAlpha, maskVolume;
         static float maskScale;
+        static Vector3[] extrusionLines;
+        static float previewThreshold;
 
         static void ClearMask()
         {
             maskImage=null;
             maskGraph=null;
             maskSamples=null;
+            extrusionLines=null;
         }
 
         // Snapshot a GPU-only source once per brush change. Dragging and subsequent
@@ -45,7 +49,7 @@ namespace PiDev.WorldFlow.Editor
             {
                 if (noise)
                 {
-                    if (!graph.Render3D(rt,Vector3.zero,Vector3.one*(2*scale),Vector3.zero))
+                    if (!graph.Render3D(rt,Vector3.zero,Vector3.one*(2*scale),Vector3.zero,transient:true))
                         throw new InvalidOperationException("The selected NoiseFlow brush could not render.");
                 }
                 else Graphics.Blit(image,rt);
@@ -65,6 +69,7 @@ namespace PiDev.WorldFlow.Editor
                     }
                 }
                 maskSamples=values;
+                extrusionLines=null;
                 maskSide=side;
                 maskVolume=noise;
                 maskGraph=graph;
@@ -81,6 +86,66 @@ namespace PiDev.WorldFlow.Editor
                 if (noise) UnityEngine.Object.DestroyImmediate(rt);
                 else RenderTexture.ReleaseTemporary(rt);
             }
+        }
+
+        static void PreviewExtrusion(VolumeTip shape)
+        {
+            if (shape==VolumeTip.Box)
+            {
+                Handles.DrawWireCube(Vector3.zero,Vector3.one*2);
+                return;
+            }
+            if (shape==VolumeTip.Cylinder)
+            {
+                Handles.DrawWireDisc(Vector3.up,Vector3.up,1);
+                Handles.DrawWireDisc(Vector3.down,Vector3.up,1);
+                Side(Vector3.left);
+                Side(Vector3.right);
+                Side(Vector3.forward);
+                Side(Vector3.back);
+                return;
+            }
+            if (brush.texture==null) return;
+            Mask(new TerrainBrush { texture=brush.texture,alpha=brush.alpha });
+            if (extrusionLines==null || previewThreshold!=brushThreshold)
+            {
+                previewThreshold=brushThreshold;
+                var lines=new System.Collections.Generic.List<Vector3>();
+                int edgeCount=0;
+                const float cell=2f/PreviewPixels;
+                for (int z=0;z<PreviewPixels;z++)
+                for (int x=0;x<PreviewPixels;x++)
+                {
+                    if (!Inside(x,z)) continue;
+                    var a=new Vector3(x*cell-1,0,z*cell-1);
+                    var b=a+Vector3.right*cell;
+                    var c=a+Vector3.forward*cell;
+                    var d=b+Vector3.forward*cell;
+                    if (!Inside(x-1,z)) Edge(a,c);
+                    if (!Inside(x+1,z)) Edge(b,d);
+                    if (!Inside(x,z-1)) Edge(a,b);
+                    if (!Inside(x,z+1)) Edge(c,d);
+                }
+                extrusionLines=lines.ToArray();
+
+                bool Inside(int x,int z) => x>=0 && z>=0 && x<PreviewPixels && z<PreviewPixels &&
+                    SampleMask(new Vector3((x+.5f)*cell-1,0,(z+.5f)*cell-1))>brushThreshold;
+                void Edge(Vector3 a,Vector3 b)
+                {
+                    const int ribSpacing=8;
+                    if (edgeCount++%ribSpacing==0)
+                    {
+                        lines.Add(a-Vector3.up);
+                        lines.Add(a+Vector3.up);
+                    }
+                    lines.Add(a-Vector3.up);
+                    lines.Add(b-Vector3.up);
+                    lines.Add(a+Vector3.up);
+                    lines.Add(b+Vector3.up);
+                }
+            }
+            if (extrusionLines.Length!=0) Handles.DrawLines(extrusionLines);
+            static void Side(Vector3 v) => Handles.DrawLine(v-Vector3.up,v+Vector3.up);
         }
 
         static float SampleMask(Vector3 q)

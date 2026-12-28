@@ -226,6 +226,20 @@ namespace PiDev.WorldFlow.Terrain
 
         public void Generate(TerrainFieldObject target, Vector3 localOrigin, List<Bounds> dirty, bool scroll = false)
         {
+            if (ChunkDebug.Enabled)
+            {
+                string algorithm=target switch
+                {
+                    HeightfieldObject h => h.heightfieldSettings.meshingMode.ToString(),
+                    DensityFieldObject d => d.densityFieldSettings.meshingMode.ToString(),
+                    DualContouringObject dc => dc.dualContouringSettings.meshingMode.ToString(),
+                    _ => target.GetType().Name
+                };
+                string path=chunkBake ? "chunk bake" : baking ? "mesh bake" : scenePreview ? "preview" : "resident";
+                string scope=scroll ? "scroll" : dirty==null ? "full" : $"{dirty.Count} dirty regions";
+                ChunkDebug.Log(target,$"Mesher start • {algorithm} • {path} • {scope}");
+            }
+            DispatchCount=0;
             completed = scheduled = 0;
             if (target.VolumeSettings != null)
             {
@@ -233,7 +247,7 @@ namespace PiDev.WorldFlow.Terrain
                 return;
             }
             var owner = (HeightfieldObject)target;
-            FullChunkBake = true;
+            FullChunkBake = !deferred || dirty==null;
             var settings = owner.heightfieldSettings;
             restoreSamples = false;
             if (!mask.Resolve(owner))
@@ -246,6 +260,9 @@ namespace PiDev.WorldFlow.Terrain
             }
 
             float step = settings.meshSampleSpacing;
+            baseLod=0;
+            if (settings.meshingMode!=Mode.UniformGrid)
+                step=settings.lodRange.Finest(step,out baseLod);
             Vector2 anchor = settings.chunkingOffset;
             bool moved = !origin.Equals(localOrigin);
             origin = localOrigin;
@@ -273,12 +290,19 @@ namespace PiDev.WorldFlow.Terrain
             }
             Prepare();
             bool clipmap = settings.meshingMode == Mode.GeometryClipmaps;
-            heightLodMap = settings.lodMap;
-            var mapBox = new Bounds(settings.terrainBounds.center,settings.terrainBounds.extents*2);
-            lodRect = new Vector4(mapBox.min.x,mapBox.min.z,Mathf.Max(step,mapBox.size.x),Mathf.Max(step,mapBox.size.z));
+            float pitch=settings.meshSampleSpacing*TerrainLodPaint.SampleStride;
+            if (heightPaint!=owner.lodPaint || heightRevision!=owner.lodPaint.Revision || heightPitch!=pitch)
+            {
+                ReleaseLodTexture();
+                heightPaint=owner.lodPaint;
+                heightRevision=heightPaint.Revision;
+                heightPitch=pitch;
+                heightLodMap=heightPaint.PlanarTexture(pitch,out lodRect);
+            }
             shader.SetVector("_LodRect",lodRect);
+            shader.SetInt("_BaseLod",baseLod);
             int lod = settings.meshingMode == Mode.UniformGrid
-                ? 0 : owner.commonSettings.maxLOD;
+                ? 0 : settings.lodRange.Levels(step,baseLod,owner.commonSettings.maxLOD);
             if (lod < 0 || lod > MaxLevels)
                 throw new ArgumentOutOfRangeException(nameof(owner.commonSettings.maxLOD), $"Heightfield LOD must be 0–{MaxLevels}.");
             var snap = Vector2Int.FloorToInt((new Vector2(origin.x, origin.z) - anchor) / (step * 2)) * 2;
@@ -310,13 +334,14 @@ namespace PiDev.WorldFlow.Terrain
             bool topology = changed || !circle.Equals(previousCircle) || step != previousSpacing ||
                 !anchor.Equals(previousAnchor) || !footprint.Equals(previousFootprint);
             var common = owner.commonSettings;
-            if (topology || mask.Changed || (moved && !(quad && mode==Mode.UniformGrid)) || (quad && (bounds.center.y != center.y || bounds.extents.y != extent.y)) ||
+            // A fresh editor mesher needs new descriptors, not new output for clean chunks.
+            if (!deferred && (topology || mask.Changed || (moved && !(quad && mode==Mode.UniformGrid)) || (quad && (bounds.center.y != center.y || bounds.extents.y != extent.y)) ||
                 !previousMatrix.Equals(owner.transform.localToWorldMatrix) ||
                 previousChannels != Channels(common) ||
                 materialMode != common.materialMode || materialCount != common.materials.Count ||
                 biomeError != settings.maxBiomeError ||
                 errorLimit != settings.maxGeometricError || lodDistance != settings.lodBaseDistance ||
-                (clipmap && morphWidth != settings.clipmapMorphWidth))
+                (clipmap && morphWidth != settings.clipmapMorphWidth)))
                 dirty = null;
             previousChannels = Channels(common);
             FullChunkBake = dirty == null;
@@ -337,7 +362,11 @@ namespace PiDev.WorldFlow.Terrain
             scheduled = work.Count;
             if (restoreSamples) MapStrips(ratio);
             bounds = new Bounds(center, extent * 2);
-            if (work.Count == 0) return;
+            if (work.Count == 0)
+            {
+                if (ChunkDebug.Enabled) ChunkDebug.Log(owner,"Height request • 0 chunks");
+                return;
+            }
             if (chunkBake)
             {
                 previousGrid = grid;
@@ -347,6 +376,7 @@ namespace PiDev.WorldFlow.Terrain
                 previousAnchor = anchor;
                 topologyValid = true;
                 heightOwner = owner;
+                if (ChunkDebug.Enabled) ChunkDebug.Keys(owner,"Height requested",HeightKeys(),this);
                 return;
             }
             DispatchHeight(owner,topology,grid,ratio,step,anchor,footprint,circle);
@@ -369,11 +399,6 @@ namespace PiDev.WorldFlow.Terrain
             shader.SetVector("_Origin", origin);
             if (topology)
             {
-                if (!Adaptive && mode != Mode.AdaptiveDelaunayTriangulation)
-                {
-                    shader.SetBuffer(buildIndices, "_Indices", indices);
-                    Dispatch(buildIndices);
-                }
                 previousGrid = grid;
                 previousChunkRatio = ratio;
                 previousCircle = circle;
@@ -381,6 +406,9 @@ namespace PiDev.WorldFlow.Terrain
                 previousAnchor = anchor;
                 topologyValid = true;
             }
+            if (ChunkDebug.Enabled)
+                ChunkDebug.Keys(owner,chunkBake ? $"Height meshing • {completed}/{scheduled} completed" :
+                    "Height requested and meshing",HeightKeys(),this);
             // Restrict paint uploads to this dispatch, including the derivative halo.
             var lo=new Vector2(float.PositiveInfinity,float.PositiveInfinity);
             var hi=new Vector2(float.NegativeInfinity,float.NegativeInfinity);
@@ -398,35 +426,45 @@ namespace PiDev.WorldFlow.Terrain
             }
             var paintRegion=new Bounds();
             paintRegion.SetMinMax(new Vector3(lo.x,0,lo.y),new Vector3(hi.x,0,hi.y));
-            Evaluate(owner,paintRegion);
-            shader.SetBuffer(buildVertices, "_Vertices", vertices);
-            Dispatch(buildVertices);
-            EvaluateBiomes(owner);
-            paintedTint = false;
-            for (int i=layers.Count-1;i>=0;--i)
+            owner.GetComponentsInChildren(false,layers);
+            if (!TryHeightProgram(owner,paintRegion,topology))
             {
-                if (layers[i] is not HeightfieldPaintLayer paintLayer || !paintLayer.isActiveAndEnabled ||
-                    !paintLayer.isEnabled || paintLayer.alpha<=0 || paintLayer.GetComponentInParent<CanvasObject>()!=owner) continue;
-                shader.SetFloat("_Alpha",paintLayer.alpha);
-                ApplyPaint(paintLayer.paint,owner.transform,paintLayer.transform,true,region:paintRegion);
-            }
-            tagged=false;
-            if (baking)
-            {
-                foreach (var layer in layers)
+                if (topology && !Adaptive && mode!=Mode.AdaptiveDelaunayTriangulation)
                 {
-                    if (layer is not NoiseGraphHeightfieldLayer g || g.tagChannel==TerrainTagChannel.None ||
-                        !g.isActiveAndEnabled || !g.isEnabled || g.alpha<=0 || g.GetComponentInParent<CanvasObject>()!=owner) continue;
-                    int k=ResolveKernel("NoiseTags");
-                    int batch=g.heightMap.BindSamples(shader,k,Math.Min(sampleCount,MaxDispatch),out int node);
-                    shader.SetBuffer(k,"_Vertices",vertices);
-                    shader.SetInt("_TagChannel",(int)g.tagChannel);
-                    shader.SetInt("_Node",node);
-                    shader.SetFloat("_Frequency",g.planeScale*g.heightMap.Graph.scale);
-                    shader.SetVector("_Offset",g.dataOffset);
-                    Dispatch(k,batch);
-                    tagged=true;
-                    break;
+                    shader.SetBuffer(buildIndices,"_Indices",indices);
+                    Dispatch(buildIndices);
+                }
+                Evaluate(owner,paintRegion);
+                shader.SetBuffer(buildVertices,"_Vertices",vertices);
+                Dispatch(buildVertices);
+                EvaluateBiomes(owner);
+                paintedTint = false;
+                for (int i=layers.Count-1;i>=0;--i)
+                {
+                    if (layers[i] is not HeightfieldPaintLayer paintLayer || !paintLayer.isActiveAndEnabled ||
+                        !paintLayer.isEnabled || paintLayer.alpha<=0 || paintLayer.GetComponentInParent<CanvasObject>()!=owner) continue;
+                    shader.SetFloat("_Alpha",paintLayer.alpha);
+                    ApplyPaint(paintLayer.paint,owner.transform,paintLayer.transform,true,region:paintRegion);
+                }
+                HeightShapes(null,paintRegion,true);
+                tagged=false;
+                if (baking)
+                {
+                    foreach (var layer in layers)
+                    {
+                        if (layer is not NoiseGraphHeightfieldLayer g || g.tagChannel==TerrainTagChannel.None ||
+                            !g.isActiveAndEnabled || !g.isEnabled || g.alpha<=0 || g.GetComponentInParent<CanvasObject>()!=owner) continue;
+                        int k=ResolveKernel("NoiseTags");
+                        int batch=BindTerrainSamples(g.heightMap,k,Math.Min(sampleCount,MaxDispatch),out int node);
+                        shader.SetBuffer(k,"_Vertices",vertices);
+                        shader.SetInt("_TagChannel",(int)g.tagChannel);
+                        shader.SetInt("_Node",node);
+                        shader.SetFloat("_Frequency",g.planeScale*g.heightMap.Graph.scale);
+                        shader.SetVector("_Offset",g.dataOffset);
+                        Dispatch(k,batch);
+                        tagged=true;
+                        break;
+                    }
                 }
             }
             if (Adaptive) BuildAdaptive();
@@ -435,12 +473,22 @@ namespace PiDev.WorldFlow.Terrain
         }
 
         public List<(ComputeShader program, string kernel, int groups, double ms)> dispatchTimes;
+        public int DispatchCount { get; private set; }
+        internal ChunkDebug.DispatchLog dispatchLog;
 
-        void Submit(ComputeShader program, int kernel, int groups, string kernelName = null)
+        void Submit(ComputeShader program, int kernel, int groups, string kernelName = null,
+            int firstSample=0,int sampleCount=0,int laneLimit=0)
         {
             const double millisecondsPerSecond = 1000;
             long start = dispatchTimes != null ? Stopwatch.GetTimestamp() : 0;
             program.Dispatch(kernel, groups, 1, 1);
+            ++DispatchCount;
+            if (dispatchLog!=null)
+            {
+                if (kernelName==null && (kernelNames==null || !kernelNames.TryGetValue(kernel,out kernelName)))
+                    kernelName="kernel #"+kernel;
+                dispatchLog.Record(program,kernelName,groups,firstSample,sampleCount,laneLimit);
+            }
             if (dispatchTimes == null) return;
             double ms = (Stopwatch.GetTimestamp() - start) * millisecondsPerSecond / Stopwatch.Frequency;
             const int MaxRecordedCalls = 128;
@@ -474,9 +522,15 @@ namespace PiDev.WorldFlow.Terrain
                 Dispatch(restoreField);
             }
             else Dispatch(clear);
-            owner.GetComponentsInChildren(false, layers);
-            for (int i = layers.Count - 1; i >= 0; --i)
+            for (int i = layers.Count - 1; i >= -1; --i)
             {
+                if (i+1<layers.Count) HeightShapes(layers[i+1],paintRegion,false);
+                if (i<0)
+                {
+                    HeightShapes(owner,paintRegion,false);
+                    HeightShapes(null,paintRegion,false);
+                    break;
+                }
                 var layer = layers[i];
                 if (!layer.isActiveAndEnabled || !layer.isEnabled || layer.alpha <= 0 ||
                     layer.GetComponentInParent<CanvasObject>() != owner) continue;
@@ -486,7 +540,7 @@ namespace PiDev.WorldFlow.Terrain
                 if (layer is NoiseGraphHeightfieldLayer graph)
                 {
                     if (graph.heightMap == null) throw new ArgumentException($"Assign a noise result on {layer.name}.");
-                    int batch = graph.heightMap.BindSamples(shader, noise, Math.Min(sampleCount, MaxDispatch), out int node);
+                    int batch = BindTerrainSamples(graph.heightMap,noise, Math.Min(sampleCount, MaxDispatch), out int node);
                     shader.SetInt("_Node", node);
                     shader.SetFloat("_Frequency", graph.planeScale * graph.heightMap.Graph.scale);
                     shader.SetFloat("_Amplitude", graph.heightScale);
@@ -731,6 +785,16 @@ namespace PiDev.WorldFlow.Terrain
 
         public void Dispose()
         {
+            if (ownedPrograms!=null)
+            {
+                foreach (var pair in ownedPrograms)
+                    if (pair.Key!=null) pair.Key.ReleaseIfCurrent(pair.Value);
+                ownedPrograms.Clear();
+            }
+            layerProgram?.Dispose();
+            shapeBuffer?.Dispose();
+            layerProgram=null;
+            ReleaseLodTexture();
             ReleaseBakeShader();
             mask.Dispose();
             ReleaseDensity();

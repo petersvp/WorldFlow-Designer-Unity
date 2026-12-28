@@ -44,7 +44,7 @@ namespace PiDev.WorldFlow.Editor
             context.Object = selected.GetComponentInParent<CanvasObject>(true);
             context.Layer = selected.GetComponentInParent<CanvasLayer>(true);
 
-            if (context.Object == null && context.Layer == null)
+            if (context.Object == null && context.Layer == null && selected.GetComponent<PiDev.WorldFlow.FloorPlan.DrawingPlan>()==null)
                 context.ActiveCoreObjectTool = WorldFlowEditorContext.CoreObjectTool.None;
 
             if (context.Layer != null)
@@ -60,6 +60,7 @@ namespace PiDev.WorldFlow.Editor
         public static void SetActiveCoreObjectTool(WorldFlowEditorContext.CoreObjectTool tool)
         {
             RefreshContext();
+            if (context.ActiveCoreObjectTool!=tool) { VolumeTool.Close(); FloorPlanTool.Cancel(); }
             context.ActiveCoreObjectTool = tool;
 
             if (tool == WorldFlowEditorContext.CoreObjectTool.None)
@@ -67,6 +68,8 @@ namespace PiDev.WorldFlow.Editor
             else
                 ToolManager.SetActiveContext<WorldFlowToolContext>();
             CoreToolChanged?.Invoke();
+            if (tool is WorldFlowEditorContext.CoreObjectTool.Volume or WorldFlowEditorContext.CoreObjectTool.FloorPlan)
+                WorldFlowSubToolOverlay.ShowBrush();
         }
 
         public static void OnSceneGUI(SceneView view)

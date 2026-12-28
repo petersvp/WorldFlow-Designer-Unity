@@ -12,17 +12,26 @@ namespace PiDev.WorldFlow.Terrain
         void BuildContour(TerrainFieldObject owner)
         {
             int cells = Volume(storageSize);
+            shapeCode.Clear();
+            Vector3 span=(Vector3)storageSize*voxel;
+            PackShapes(null,new Bounds(fieldMin+(Vector3)storageMin*voxel+span*.5f,span),false,true);
             Reserve(ref contourNodes,cells,VertexStride);
             int side = 1 << maxLevel;
             shader.SetInt("_MaxSide",side);
             shader.SetFloat("_ContourError",contour.maxGeometricError);
             shader.SetFloat("_CreaseCos",Mathf.Cos(contour.creaseAngle*Mathf.Deg2Rad));
-            RunNodes(NodeKernel("HermiteCells",field));
+            bool gathered=maxLevel==0;
+            if (gathered) RunNodes(NodeKernel("HermiteCells",field));
             foreach (var layer in densityLayers)
             {
                 if (!(layer is HermiteLayerBase h) ||
                     h.blendMode != DualContouringObject.LayerBlendMode.MergeConstraints ||
                     h.constraintWeight <= 0) continue;
+                if (!gathered)
+                {
+                    RunNodes(NodeKernel("HermiteCells",field));
+                    gathered=true;
+                }
                 Reserve(ref dualField,checked(samples*fieldWords),FieldStride);
                 foreach (var r in nodeRegions)
                     EvaluateDensity(owner,dualField,r.min-Vector3Int.one,r.size+Vector3Int.one*3,h);
@@ -32,19 +41,31 @@ namespace PiDev.WorldFlow.Terrain
             if (maxLevel > 0)
             {
                 UploadLevels();
-                int collapse = NodeKernel("CollapseHermite",field);
-                shader.SetBuffer(collapse,"_Lods",levelsBuffer);
-                for (int step=2; step<=side; step*=2)
+                const int BrickSide=4;
+                int reduce=NodeKernel("ReduceHermite",field);
+                shader.SetBuffer(reduce,"_Lods",levelsBuffer);
+                // Only cross-brick dependencies require a new dispatch.
+                for (int stride=1;stride<side;stride*=BrickSide)
                 {
-                    shader.SetInt("_Size",step);
-                    RunNodes(collapse,step);
+                    int width=Mathf.Min(BrickSide,side/stride);
+                    shader.SetInt("_LeafStride",stride);
+                    shader.SetInt("_BrickSide",width);
+                    shader.SetInt("_GatherLeaves",stride==1 && !gathered ? 1 : 0);
+                    foreach (var r in nodeRegions)
+                    {
+                        SetTriple("_NodeMin",r.min);
+                        SetTriple("_NodeSize",r.size/(stride*width));
+                        Run(reduce,Volume(r.size/stride));
+                    }
                 }
+                return;
             }
             RunNodes(NodeKernel("ContourVertices",field));
 
             int NodeKernel(string name, ComputeBuffer source)
             {
                 int k = ResolveKernel(name);
+                if (name=="HermiteCells" || name=="ReduceHermite" || name=="MergeHermite") BindShapes(k);
                 shader.SetBuffer(k,"_Values",source);
                 shader.SetBuffer(k,"_Cells",contourNodes);
                 return k;

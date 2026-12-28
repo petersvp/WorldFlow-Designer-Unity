@@ -15,18 +15,17 @@ namespace PiDev.WorldFlow.Editor
     {
         const double EditDelay = 0.12;
         const double FrameBudget = 0.005;
-        const double CameraDelay = 0.25;
         class Request
         {
             public TerrainFieldObject owner;
             public Camera camera;
-            public bool trace;
+            public bool explicitBake, stroke;
             public double due;
+            public ChunkDebug.DispatchLog dispatchLog;
         }
         static readonly List<Request> pending = new();
         static readonly Dictionary<CanvasLayer,Bounds> footprints = new();
-        static readonly Dictionary<HeightfieldObject,(Vector3 position,Quaternion rotation,Matrix4x4 projection)> views = new();
-        static readonly HashSet<HeightfieldObject> tracked = new();
+        static readonly Dictionary<int,(TerrainFieldObject owner,Bounds region)> lodStrokes=new();
         static Request current;
         static IEnumerator<int> steps;
         static int progress = -1;
@@ -38,9 +37,8 @@ namespace PiDev.WorldFlow.Editor
             TerrainFieldObject.CancelBake = Cancel;
             Undo.postprocessModifications += Modified;
             ObjectChangeEvents.changesPublished += AssetsChanged;
-            Undo.undoRedoPerformed += () => EditorApplication.delayCall += UndoChanged;
+            Undo.undoRedoEvent += OnUndoRedo;
             Selection.selectionChanged += TrackSelected;
-            SceneView.duringSceneGui += CameraChanged;
             AssemblyReloadEvents.beforeAssemblyReload += Clear;
             EditorApplication.playModeStateChanged += _ => Clear();
             EditorApplication.delayCall += TrackSelected;
@@ -54,25 +52,30 @@ namespace PiDev.WorldFlow.Editor
             return scene != null ? scene.camera : Camera.main;
         }
 
-        static void Enqueue(TerrainFieldObject owner,Camera camera,bool trace)
+        static void Enqueue(TerrainFieldObject owner,Camera camera,bool explicitBake)
         {
             if (owner == null || !owner.isActiveAndEnabled || !owner.isEnabled || EditorUtility.IsPersistent(owner)) return;
             if (Application.IsPlaying(owner.gameObject)) return;
-            if (owner is HeightfieldObject height) tracked.Add(height);
             var entry = pending.Find(x=>x.owner == owner);
+            if (ChunkDebug.Enabled) ChunkDebug.Log(owner,entry==null ? "Queued editor bake" : "Merged into pending editor bake");
             if (entry == null) { entry = new Request {owner=owner}; pending.Add(entry); }
-            entry.trace |= trace;
+            entry.explicitBake |= explicitBake;
             if (camera != null) entry.camera = camera;
-            entry.due = EditorApplication.timeSinceStartup + (entry.trace ? 0 : EditDelay);
+            entry.due = EditorApplication.timeSinceStartup + (entry.explicitBake || entry.stroke ? 0 : EditDelay);
             pending.Remove(entry);
             pending.Insert(0,entry);
             EditorApplication.update -= Tick;
             EditorApplication.update += Tick;
         }
 
-        static void Stop()
+        static void Stop(bool finished=false)
         {
             steps?.Dispose();
+            if (ChunkDebug.Enabled && current!=null && current.owner!=null)
+            {
+                string status=finished ? "Editor bake finished" : "Editor bake interrupted";
+                ChunkDebug.Log(current.owner,current.dispatchLog==null ? status : $"{status} • {current.dispatchLog}");
+            }
             steps = null;
             current = null;
             cancel = false;
@@ -82,16 +85,16 @@ namespace PiDev.WorldFlow.Editor
 
         public static void PauseAutomatic(HeightfieldObject height)
         {
-            pending.RemoveAll(x=>x.owner==height && !x.trace);
-            if (current!=null && current.owner==height && !current.trace) Stop();
+            pending.RemoveAll(x=>x.owner==height && !x.explicitBake);
+            if (current!=null && current.owner==height && !current.explicitBake) Stop();
         }
 
         static void Cancel(TerrainFieldObject owner)
         {
             pending.RemoveAll(x=>x.owner == owner);
             if (current != null && current.owner == owner) Stop();
-            if (owner is HeightfieldObject h) { views.Remove(h); tracked.Remove(h); }
-            foreach (var layer in owner.GetComponentsInChildren<CanvasLayer>(true)) footprints.Remove(layer);
+            if (!owner.isActiveAndEnabled)
+                foreach (var layer in owner.GetComponentsInChildren<CanvasLayer>(true)) footprints.Remove(layer);
         }
 
         static readonly Dictionary<TileVoxObject,IEnumerator<int>> tiles = new();
@@ -100,6 +103,7 @@ namespace PiDev.WorldFlow.Editor
         {
             if (owner == null || Application.isPlaying || EditorUtility.IsPersistent(owner)) return;
             if (tiles.TryGetValue(owner,out var previous)) previous.Dispose();
+            if (ChunkDebug.Enabled) ChunkDebug.Log(owner,"Queued TileVox chunk request");
             tiles[owner] = owner.BakeChunks(ActiveCamera()).GetEnumerator();
             EditorApplication.update -= Tick;
             EditorApplication.update += Tick;
@@ -127,9 +131,8 @@ namespace PiDev.WorldFlow.Editor
             foreach (var task in tiles.Values) task.Dispose();
             tiles.Clear();
             pending.Clear();
-            views.Clear();
-            tracked.Clear();
             footprints.Clear();
+            lodStrokes.Clear();
             EditorApplication.update -= Tick;
         }
 
@@ -137,10 +140,14 @@ namespace PiDev.WorldFlow.Editor
         {
             if (EditorApplication.isCompiling || EditorApplication.isPlayingOrWillChangePlaymode) { Clear(); return; }
             if (tiles.Count>0) TickTiles();
-            // A changed layout invalidates pending GPU output. Do not mix
-            // descriptors from the old bake with the new layer/settings state.
-            if (current!=null && current.owner!=null && current.owner.FullBakeRequested &&
-                pending.Exists(x=>x.owner==current.owner && x.due<=EditorApplication.timeSinceStartup)) Stop();
+            if (current!=null && current.owner!=null && current.owner.BakeRootLost)
+            {
+                if (ChunkDebug.Enabled) ChunkDebug.Log(current.owner,"[Meshes] removed or moved • cancelling active and queued terrain work");
+                Cancel(current.owner);
+                return;
+            }
+            // Only the explicit Bake button may supersede a local bake with a full one.
+            if (current!=null && !current.explicitBake && pending.Exists(x=>x.owner==current.owner && x.explicitBake)) Stop();
             if (cancel || (current != null && (current.owner == null || !current.owner.isActiveAndEnabled || !current.owner.isEnabled)))
             {
                 if (current != null) pending.RemoveAll(x=>x.owner == current.owner);
@@ -159,14 +166,22 @@ namespace PiDev.WorldFlow.Editor
                     var owner = current.owner;
                     if (owner == null || !owner.isActiveAndEnabled || !owner.isEnabled) { Stop(); return; }
                     var camera = current.camera != null ? current.camera : ActiveCamera();
-                    steps = owner.BakeSteps(camera,true,current.trace,true).GetEnumerator();
+                    if (ChunkDebug.Enabled) ChunkDebug.Log(owner,$"Editor bake started • {pending.Count} other requests pending");
+                    if (ChunkDebug.Enabled) current.dispatchLog=new ChunkDebug.DispatchLog();
+                    steps = owner.BakeSteps(camera,localized:!current.explicitBake,trace:current.explicitBake,
+                        deferred:true,dispatchLog:current.dispatchLog).GetEnumerator();
                     progress = Progress.Start("WorldFlow • "+owner.name,"Preparing terrain");
                     Progress.RegisterCancelCallback(progress,()=>{ cancel=true; return true; });
                 }
                 bool applied=false;
                 do
                 {
-                    if (!steps.MoveNext()) { Stop(); SceneView.RepaintAll(); return; }
+                    if (!steps.MoveNext())
+                    {
+                        Stop(true);
+                        SceneView.RepaintAll();
+                        return;
+                    }
                     if (steps.Current == 0) break;
                     applied=true;
                 } while (EditorApplication.timeSinceStartup-now < FrameBudget);
@@ -175,6 +190,10 @@ namespace PiDev.WorldFlow.Editor
                     Progress.Report(progress,current.owner.BakeProgress,"Applying terrain chunks");
                     SceneView.RepaintAll();
                 }
+            }
+            catch (OperationCanceledException) when (current!=null && current.owner!=null)
+            {
+                Cancel(current.owner);
             }
             catch (Exception ex) { Debug.LogException(ex,current?.owner); Stop(); }
         }
@@ -199,23 +218,34 @@ namespace PiDev.WorldFlow.Editor
             else if (layer is HeightFieldHermiteLayer hermite) box = hermite.imageBounds;
             else return false;
             var m = owner.transform.worldToLocalMatrix * layer.transform.localToWorldMatrix;
+            if (layer is HeightmapDensityFieldLayer or HeightFieldHermiteLayer)
+            {
+                // Image sampling spans the projection axis, including tilted stamps.
+                var volume = owner is DensityFieldObject d ? d.densityFieldSettings.terrainBounds :
+                    ((DualContouringObject)owner).dualContouringSettings.terrainBounds;
+                var inverse=m.inverse;
+                Vector3 y=inverse.GetRow(1);
+                float halfSpan=Vector3.Dot(new Vector3(Mathf.Abs(y.x),Mathf.Abs(y.y),Mathf.Abs(y.z)),volume.extents);
+                box.center=new Vector3(box.center.x,inverse.MultiplyPoint3x4(volume.center).y,box.center.z);
+                box.extents=new Vector3(box.extents.x,halfSpan,box.extents.z);
+            }
             var e = box.extents;
             Vector3 extent = default;
             for (int i=0;i<3;i++)
                 extent[i] = Mathf.Abs(m[i,0])*e.x+Mathf.Abs(m[i,1])*e.y+Mathf.Abs(m[i,2])*e.z;
             box = new Bounds(m.MultiplyPoint3x4(box.center),extent*2);
-            if (owner is HeightfieldObject || layer is PaintDensityFieldLayer || layer is PaintHermiteLayer) return true;
-            if (m.m01 != 0 || m.m21 != 0) return false;
-            var volume = owner is DensityFieldObject d ? d.densityFieldSettings.terrainBounds :
-                ((DualContouringObject)owner).dualContouringSettings.terrainBounds;
-            box.center = new Vector3(box.center.x,volume.center.y,box.center.z);
-            box.size = new Vector3(box.size.x,volume.size.y,box.size.z);
             return true;
         }
 
-        public static void TrackStroke(CanvasLayer layer,TerrainFieldObject owner)
+        public static void RequestStroke(CanvasLayer layer,TerrainFieldObject owner,Bounds region)
         {
             if (Footprint(layer,owner,out var box)) footprints[layer]=box;
+            owner.RequestMeshing(region);
+            // Merge with queued work, but never debounce a continuous brush drag.
+            var entry=pending.Find(x=>x.owner==owner);
+            if (entry==null) return;
+            entry.stroke=true;
+            entry.due=EditorApplication.timeSinceStartup;
         }
 
         static void TrackSelected()
@@ -246,10 +276,7 @@ namespace PiDev.WorldFlow.Editor
                 foreach (var owner in Object.FindObjectsByType<TerrainFieldObject>(FindObjectsSortMode.None))
                 {
                     if (Application.IsPlaying(owner.gameObject) && !owner.commonSettings.terrainIsRuntimeDynamic) continue;
-                    if ((asset is Material m && owner.commonSettings.materials.Contains(m)) ||
-                        (owner is HeightfieldObject hf && hf.heightfieldSettings.lodMap==asset) ||
-                        (owner is DensityFieldObject df && df.densityFieldSettings.resolutionMap==asset) ||
-                        (owner is DualContouringObject dc && dc.dualContouringSettings.resolutionMap==asset))
+                    if (asset is Material m && owner.commonSettings.materials.Contains(m))
                     {
                         owner.RequestMeshing();
                         continue;
@@ -275,11 +302,36 @@ namespace PiDev.WorldFlow.Editor
             }
         }
 
+        public static void TrackLodStroke(TerrainFieldObject owner,Bounds region,int group)
+        {
+            if (lodStrokes.TryGetValue(group,out var previous) && previous.owner==owner)
+                region.Encapsulate(previous.region);
+            lodStrokes[group]=(owner,region);
+        }
+
+        static void OnUndoRedo(in UndoRedoInfo info)
+        {
+            if (lodStrokes.TryGetValue(info.undoGroup,out var stroke) && stroke.owner!=null)
+            {
+                EditorApplication.delayCall+=()=>
+                {
+                    if (stroke.owner!=null) stroke.owner.RequestMeshing(stroke.region);
+                };
+                return;
+            }
+            EditorApplication.delayCall+=UndoChanged;
+        }
+
         static void UndoChanged()
         {
             if (Selection.activeGameObject == null) return;
             var owner = Selection.activeGameObject.GetComponentInParent<TerrainFieldObject>();
-            if (owner != null) owner.RequestMeshing();
+            var layer=Selection.activeGameObject.GetComponentInParent<CanvasLayer>();
+            if (owner!=null && layer!=null && Footprint(layer,owner,out var box))
+            {
+                if (footprints.TryGetValue(layer,out var old) && old!=box) owner.RequestMeshing(old);
+                owner.RequestMeshing(box);
+            }
             var tileOwner=Selection.activeGameObject.GetComponentInParent<TileVoxObject>();
             if (tileOwner!=null) QueueTiles(tileOwner);
             TrackSelected();
@@ -311,12 +363,8 @@ namespace PiDev.WorldFlow.Editor
                 }
                 if (layer != null && Footprint(layer,owner,out var box))
                 {
-                    if (footprints.TryGetValue(layer,out var old))
-                    {
-                        owner.RequestMeshing(old);
-                        owner.RequestMeshing(box);
-                    }
-                    else owner.RequestMeshing();
+                    if (footprints.TryGetValue(layer,out var old) && old!=box) owner.RequestMeshing(old);
+                    owner.RequestMeshing(box);
                     footprints[layer] = box;
                 }
                 else if (c is TerrainFieldObject || layer != null || c is Volume || c.GetComponent<Volume>()!=null || c == owner.transform)
@@ -325,41 +373,5 @@ namespace PiDev.WorldFlow.Editor
             return changes;
         }
 
-        static void CameraChanged(SceneView scene)
-        {
-            if (Event.current.type != EventType.Repaint || scene != SceneView.lastActiveSceneView ||
-                Application.isPlaying) return;
-            if (Selection.activeGameObject!=null)
-            {
-                var selected=Selection.activeGameObject.GetComponentInParent<HeightfieldObject>();
-                if (selected!=null) tracked.Add(selected);
-            }
-            if (tracked.Count==0) return;
-            var camera=ActiveCamera();
-            foreach (var owner in tracked) TrackCamera(owner,camera);
-        }
-
-        static void TrackCamera(HeightfieldObject height,Camera cam)
-        {
-            if (height == null || !height.isActiveAndEnabled || !height.isEnabled) return;
-            if (TerrainLivePreview.Active(height)) return;
-            var h = height.heightfieldSettings;
-            if (h.meshingMode != HeightfieldObject.MeshingMode.GeometryClipmaps &&
-                h.meshingMode != HeightfieldObject.MeshingMode.UniformGrid) return;
-            if (h.domainType == HeightfieldObject.HeightfieldDomainType.Quad && h.meshingMode == HeightfieldObject.MeshingMode.UniformGrid) return;
-            var pin = height.commonSettings.meshOriginTransform;
-            if (cam == null) return;
-            Transform t = pin != null && height.commonSettings.meshOriginMode != MeshingOriginMode.ActiveCamera ? pin : cam.transform;
-            var driver=t.GetComponent<Camera>();
-            var projection=driver!=null ? driver.projectionMatrix : Matrix4x4.identity;
-            bool known = views.TryGetValue(height,out var old);
-            if (known && (t.position-old.position).sqrMagnitude < h.meshSampleSpacing*h.meshSampleSpacing &&
-                (h.domainType != HeightfieldObject.HeightfieldDomainType.CameraArc || (old.rotation == t.rotation && old.projection==projection))) return;
-            views[height] = (t.position,t.rotation,projection);
-            if (!known) return;
-            height.RequestMeshing();
-            var job = pending.Find(x=>x.owner == height);
-            if (job != null && !job.trace) job.due = EditorApplication.timeSinceStartup+CameraDelay;
-        }
     }
 }

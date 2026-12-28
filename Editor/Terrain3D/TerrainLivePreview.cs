@@ -48,7 +48,7 @@ namespace PiDev.WorldFlow.Editor
             SceneView.RepaintAll();
         }
 
-        static void Stop()
+        internal static void Stop()
         {
             Restore();
             if (owner!=null) owner.SetLiveEditing(false);

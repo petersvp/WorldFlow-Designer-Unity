@@ -8,7 +8,7 @@ namespace PiDev.WorldFlow.Noise.Graph
     public class NFLGraphNodeResult : ScriptableObject
     {
         private const int Vector4Stride = sizeof(float) * 4;
-        private const int MaxRegisterBufferBytes = 64 * 1024 * 1024;
+        internal const int MaxRegisterBufferBytes = 64 * 1024 * 1024;
 
         [SerializeField, HideInInspector] private NFLGraph graph;
         [SerializeField, HideInInspector] private string nodeId;
@@ -22,6 +22,12 @@ namespace PiDev.WorldFlow.Noise.Graph
         public string NodeId => nodeId;
 
         public int Revision { get; private set; }
+
+        internal NFLGraphRegisterGpuProgram CachedProgram => program;
+        internal void ReleaseIfCurrent(NFLGraphRegisterGpuProgram owned)
+        {
+            if (program==owned) ReleaseProgram();
+        }
 
         public void InvalidateProgram()
         {
@@ -59,10 +65,18 @@ namespace PiDev.WorldFlow.Noise.Graph
         }
 
         public bool Render3D(RenderTexture target, Vector3 origin, Vector3 scale,
-            Vector3 rotationDegrees)
+            Vector3 rotationDegrees,bool transient=false)
         {
-            if (!TryPrepareTarget(target, TextureDimension.Tex3D, out int kernel)) return false;
-            return DispatchTexture(target, kernel, origin, scale, rotationDegrees, 3);
+            var previous=program;
+            try
+            {
+                if (!TryPrepareTarget(target, TextureDimension.Tex3D, out int kernel)) return false;
+                return DispatchTexture(target, kernel, origin, scale, rotationDegrees, 3);
+            }
+            finally
+            {
+                if (transient && program!=previous) ReleaseProgram();
+            }
         }
 
         public static RenderTexture Create2DTarget(int width, int height)

@@ -153,6 +153,12 @@ namespace PiDev.WorldFlow.Terrain
                     }
                     return;
                 }
+                if (hull.mode==Core.BrushClip.CullInside)
+                {
+                    remainder.Add(a); remainder.Add(b); remainder.Add(c);
+                    return;
+                }
+                bool touching=hull.mode==Core.BrushClip.CullTouching;
                 polygon.Clear();
                 polygon.Add(a);
                 polygon.Add(b);
@@ -182,14 +188,23 @@ namespace PiDev.WorldFlow.Terrain
                         start = end;
                     }
                     if (!anyOutside) continue;
-                    Fan(outside, remainder);
-                    if (inside.Count < Triangle) return;
+                    if (!touching) Fan(outside, remainder);
+                    if (inside.Count==0 && touching)
+                    {
+                        remainder.Add(a); remainder.Add(b); remainder.Add(c);
+                        return;
+                    }
+                    if (!touching && inside.Count < Triangle) return;
                     (inside, polygon) = (polygon, inside);
 
                     float Distance(int index) =>
                         Vector3.Dot(plane, TerrainPosition(index) - center) - plane.w;
                 }
-                if (mask.Inclusive) Fan(polygon, result);
+                if (mask.Inclusive)
+                {
+                    if (touching) { result.Add(a); result.Add(b); result.Add(c); }
+                    else Fan(polygon, result);
+                }
             }
 
             int Cut(int hull, int plane, int a, int b, float start, float end)

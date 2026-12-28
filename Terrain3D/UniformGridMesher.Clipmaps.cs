@@ -13,18 +13,29 @@ namespace PiDev.WorldFlow.Terrain
             var center=anchor+(Vector2)snap*step;
             int width=heightLodMap.width,height=heightLodMap.height;
             float dx=lodRect.z/width,dz=lodRect.w/height;
+            var values=heightLodMap.GetRawTextureData<float>();
+            int finer=0,coarser=radius;
             for (int y=0;y<height;y++)
             for (int x=0;x<width;x++)
             {
-                float detail=Mathf.Clamp01(heightLodMap.GetPixel(x,y).r);
-                int level=Mathf.RoundToInt((1-detail)*lod);
-                if (level>=lod) continue;
-                float u=Mathf.Abs(lodRect.x+(x+.5f)*dx-center.x)+dx*.5f;
-                float v=Mathf.Abs(lodRect.y+(y+.5f)*dz-center.y)+dz*.5f;
+                float detail=values[x+y*width];
+                if (detail==0) continue;
+                float u=Mathf.Abs(lodRect.x+(x+.5f)*dx-center.x);
+                float v=Mathf.Abs(lodRect.y+(y+.5f)*dz-center.y);
                 const int snapPadding=2;
-                radius=Math.Max(radius,Mathf.CeilToInt(Mathf.Max(u,v)/(step*(1<<level)))+snapPadding);
+                float distance=Mathf.Max(u,v)/step;
+                int level=0;
+                while (level<lod && distance>radius*(1<<level)) ++level;
+                int desired=TerrainLodRange.Bias(level,detail,lod);
+                if (detail>0)
+                {
+                    float far=Mathf.Max(u+dx*.5f,v+dz*.5f);
+                    finer=Math.Max(finer,Mathf.CeilToInt(far/(step*(1<<desired)))+snapPadding);
+                }
+                else if (desired>level)
+                    coarser=Math.Min(coarser,Mathf.FloorToInt(distance/(1<<(desired-1)))-snapPadding);
             }
-            return radius;
+            return Math.Max(finer,coarser);
         }
 
         // Keep both axes and squared CBT node offsets addressable in signed 32-bit buffers.

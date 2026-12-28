@@ -18,7 +18,7 @@ float4 SculptBytes(uint v)
     return float4(v&255u,(v>>8)&255u,(v>>16)&255u,v>>24);
 }
 
-int SculptAddress(int3 p)
+int SculptAddress(int3 p,int2 cells)
 {
     int3 key=(int3)floor(float3(p)/_SculptSide);
     uint3 u=asuint(key);
@@ -27,7 +27,7 @@ int SculptAddress(int3 p)
     {
         int4 entry=_SculptPages[slot];
         if (entry.w==0) break;
-        if (all(entry.xyz==key))
+        if (entry.w>cells.x && entry.w<=cells.y && all(entry.xyz==key))
         {
             int3 q=p-key*_SculptSide;
             return entry.w-1+q.x+_SculptSide*(q.z+_SculptSide*q.y);
@@ -45,10 +45,9 @@ struct SculptResult
     float4 weights, ids;
 };
 
-SculptResult SampleSculpt(float3 p, bool volume, bool surface)
+SculptResult SampleSculptGrid(float3 pos,bool volume,bool surface,int2 cells)
 {
     SculptResult result=(SculptResult)0;
-    float3 pos=mul(_SculptGrid,float4(p,1)).xyz;
     int3 low=(int3)floor(pos);
     if (_SculptTileSize!=0 && (any(low<_SculptTile) || any(low>=_SculptTile+_SculptTileSize))) return result;
     float3 t=frac(pos);
@@ -58,7 +57,7 @@ SculptResult SampleSculpt(float3 p, bool volume, bool surface)
         float3 w=lerp(1-t,t,float3(offset));
         float a=w.x*w.y*w.z;
         if (a<=0) continue;
-        int address=SculptAddress(low+offset);
+        int address=SculptAddress(low+offset,cells);
         if (address<0) continue;
         SculptCell s=_SculptCells[address];
         result.shape+=a*float2(s.bias,s.coverage);
@@ -79,6 +78,11 @@ SculptResult SampleSculpt(float3 p, bool volume, bool surface)
         }
     }
     return result;
+}
+
+SculptResult SampleSculpt(float3 p,bool volume,bool surface)
+{
+    return SampleSculptGrid(mul(_SculptGrid,float4(p,1)).xyz,volume,surface,int2(0,2147483647));
 }
 
 void ApplySurface(inout Vertex v,inout float3 tint,SculptResult s)

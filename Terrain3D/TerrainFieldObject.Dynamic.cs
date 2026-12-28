@@ -24,7 +24,7 @@ namespace PiDev.WorldFlow.Terrain
             hash.Add(common.meshGenerationRadius);
             hash.Add(common.materialMode);
             hash.Add(common.vertexChannels);
-            hash.Add(common.maxLOD);
+            hash.Add(common.maxLOD); hash.Add(lodPaint.Revision);
             hash.Add(common.updateMode);
             if (common.meshOriginMode==MeshingOriginMode.OriginObject && common.meshOriginTransform!=null)
                 hash.Add(common.meshOriginTransform.position);
@@ -45,7 +45,7 @@ namespace PiDev.WorldFlow.Terrain
                 hash.Add(s.maxGeometricError); hash.Add(s.maxBiomeError);
                 hash.Add(s.clipmapHalfExtent); hash.Add(s.clipmapMorphWidth);
                 hash.Add(s.chunkSize); hash.Add(s.chunkingOffset); hash.Add(s.lodBaseDistance);
-                TextureInput(s.lodMap);
+                hash.Add(s.lodRange.minSpacing); hash.Add(s.lodRange.maxSpacing);
             }
             else if (VolumeSettings!=null)
             {
@@ -54,7 +54,7 @@ namespace PiDev.WorldFlow.Terrain
                 hash.Add(s.voxelSize); hash.Add(s.densityBand); hash.Add(s.lodBaseDistance);
                 hash.Add(s.materialBoundaries); hash.Add(s.colorBoundaries);
                 hash.Add(s.UseResident); hash.Add(s.residentTriangleCapacity);
-                TextureInput(s.resolutionMap);
+                hash.Add(s.lodRange.minSpacing); hash.Add(s.lodRange.maxSpacing); hash.Add(s.lodMode);
                 if (s is DensityFieldSettings d) { hash.Add(d.meshingMode); hash.Add(d.dualError); }
                 if (s is DualContouringSettings dc)
                 {
@@ -112,10 +112,12 @@ namespace PiDev.WorldFlow.Terrain
                     case HeightmapDensityFieldLayer map:
                         TextureInput(map.heightmap); TextureInput(map.biomeMap); hash.Add(map.imageBounds);
                         hash.Add(map.imageMode); hash.Add(map.depth); hash.Add(map.threshold);
+                        hash.Add(map.elevation); hash.Add(map.anchor);
                         break;
                     case HeightFieldHermiteLayer field:
                         TextureInput(field.heightmap); TextureInput(field.biomeMap); hash.Add(field.imageBounds);
                         hash.Add(field.imageMode); hash.Add(field.depth); hash.Add(field.threshold);
+                        hash.Add(field.elevation); hash.Add(field.anchor);
                         break;
                     case HeightfieldPaintLayer paint:
                         hash.Add(paint.paint.Revision);

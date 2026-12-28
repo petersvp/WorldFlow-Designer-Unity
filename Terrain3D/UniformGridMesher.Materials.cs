@@ -20,6 +20,20 @@ namespace PiDev.WorldFlow.Terrain
 
         bool Slots => materialMode == MeshingMaterialMode.MaterialSlots;
 
+        static Vector4 BiomeIds(HeightfieldLayerBase layer,int capacity,out bool red,ref int highest)
+        {
+            var channels=layer.biomeChannels;
+            red=channels.encoding==HeightfieldLayerBase.BiomeEncoding.RedBlend;
+            Vector4 ids=new(channels.red,channels.green,red ? 0 : channels.blue,red ? 0 : channels.alpha);
+            for (int j=0;j<HeightfieldInfluences;++j)
+            {
+                if (ids[j]<0 || ids[j]>=capacity)
+                    throw new ArgumentException($"Biome ID {ids[j]} on {layer.name} exceeds the {capacity}-entry palette.");
+                highest=Math.Max(highest,(int)ids[j]);
+            }
+            return ids;
+        }
+
         void EvaluateBiomes(HeightfieldObject layersOwner)
         {
             var settings = layersOwner.commonSettings;
@@ -41,7 +55,7 @@ namespace PiDev.WorldFlow.Terrain
                 {
                     if (graph.biomeMap == null) throw new ArgumentException($"Assign a biome result on {layer.name}.");
                     kernel = noiseBiome;
-                    batch = graph.biomeMap.BindSamples(shader, kernel, Math.Min(sampleCount, MaxDispatch), out int node);
+                    batch = BindTerrainSamples(graph.biomeMap,kernel, Math.Min(sampleCount, MaxDispatch), out int node);
                     shader.SetInt("_Node", node);
                     shader.SetFloat("_Frequency", graph.planeScale * graph.biomeMap.Graph.scale);
                     shader.SetVector("_Offset", graph.dataOffset);
@@ -58,15 +72,7 @@ namespace PiDev.WorldFlow.Terrain
                 }
                 else continue;
 
-                var channels = layer.biomeChannels;
-                bool red = channels.encoding == HeightfieldLayerBase.BiomeEncoding.RedBlend;
-                Vector4 ids = new(channels.red, channels.green, red ? 0 : channels.blue, red ? 0 : channels.alpha);
-                for (int j = 0; j < HeightfieldInfluences; ++j)
-                {
-                    if (ids[j] < 0 || ids[j] >= capacity)
-                        throw new ArgumentException($"Biome ID {ids[j]} on {layer.name} exceeds the {capacity}-entry palette.");
-                    highest = Math.Max(highest, (int)ids[j]);
-                }
+                var ids=BiomeIds(layer,capacity,out bool red,ref highest);
                 shader.SetInt("_RedBlend", red ? 1 : 0);
                 shader.SetVector("_LayerIds", ids);
                 shader.SetFloat("_Alpha", layer.alpha);

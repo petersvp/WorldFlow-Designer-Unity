@@ -69,7 +69,9 @@ uint PointIndex(Block c, int3 p, int face, uint k)
 {
     if (face == Regular)
     {
+#ifndef WF_TILE
         if (_DualPass != 0) return _Links[Address(p+Corner(k)-1)];
+#endif
         return Address(p+Corner(k)*c.stride);
     }
     // Lengyel Fig. 4.16: fine side 0..8 in row order, coarse side 9,A,B,C
@@ -141,8 +143,10 @@ Vertex EdgePoint(Block c, int3 p, int face, uint edge)
     float t = EdgeFraction(f.pointValue.w,g.pointValue.w);
     float3 q = lerp(f.pointValue.xyz,g.pointValue.xyz,t);
     float3 n;
+#ifndef WF_TILE
     if (_DualPass != 0) n = lerp(_DualNormals[low],_DualNormals[high],t);
     else
+#endif
     {
         n = -lerp(Gradient(int3(f.pointValue.xyz)),Gradient(int3(g.pointValue.xyz)),t);
         if (c.faces != 0 && (face == Regular || (x>=9 && y>=9))) q = Inset(c,q);
@@ -348,8 +352,10 @@ void Count(uint id : SV_DispatchThreadID)
     }
 #else
     uint2 projected = 0;
+#ifndef WF_TILE
     if (_MaterialBoundaryMode == CubicBoundary || _ColorBoundaryMode == CubicBoundary)
         projected = ColumnLabels(min(p,c.start+c.size*c.stride-1));
+#endif
 #endif
     [loop] for (uint i=0; i<total; ++i)
     {
@@ -380,18 +386,16 @@ void Prefix(uint id : SV_DispatchThreadID)
     _Status[0] = first > _Capacity ? 1 : 0;
 }
 
-[numthreads(THREADS,1,1)]
-void Emit(uint id : SV_DispatchThreadID)
+void EmitCell(Block c,int3 p,int face)
 {
-    if (id >= _Count || _Status[0] != 0) return;
-    Block c; int3 p;
-    int face = FindCell(_First+id,c,p);
     uint row = CaseOffset(c,p,face), total = _Cases[row];
     if (total == 0) return;
 #ifdef WF_BOUNDARIES
     uint2 projected = 0;
+#ifndef WF_TILE
     if (_MaterialBoundaryMode == CubicBoundary || _ColorBoundaryMode == CubicBoundary)
         projected = ColumnLabels(min(p,c.start+c.size*c.stride-1));
+#endif
 #endif
     [loop] for (uint i=0; i<total; ++i)
     {
@@ -408,4 +412,13 @@ void Emit(uint id : SV_DispatchThreadID)
         OutputSurface(c,a,b,d);
 #endif
     }
+}
+
+[numthreads(THREADS,1,1)]
+void Emit(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count || _Status[0] != 0) return;
+    Block c; int3 p;
+    int face = FindCell(_First+id,c,p);
+    EmitCell(c,p,face);
 }

@@ -238,8 +238,7 @@ namespace PiDev.WorldFlow.Terrain
         [Min(0.001f), Tooltip("Distance in local XZ before QuadTree and ConcurrentBinaryTrees may coarsen. Each subsequent level doubles the distance.")]
         public float lodBaseDistance = 32f;
 
-        [Tooltip("XZ detail mask. White requests fine geometry, black permits distance LOD.")]
-        public Texture2D lodMap;
+        public TerrainLodRange lodRange=new();
 
         [Min(4), Tooltip("Half-width of each snapped clipmap level in samples, rounded up to even. The last ring covers the remaining domain.")]
         public int clipmapHalfExtent = 64;
@@ -288,8 +287,8 @@ namespace PiDev.WorldFlow.Terrain
         [Min(1), Tooltip("Shared GPU pool in triangles, rounded up to 16-triangle pages. Each nonempty chunk uses whole pages. Overflow hides the affected batch. Increase capacity and request a full rebuild.")]
         public int residentTriangleCapacity = 65536;
 
-        [Tooltip("Readable linear XZ resolution map over Local Bounds. Red 0 permits maxLOD, red 1 forces base resolution. Each chunk uses its highest requested detail.")]
-        [InspectorName("LOD Map")] public Texture2D resolutionMap;
+        public TerrainLodMode lodMode;
+        public TerrainLodRange lodRange=new();
 
         [Min(0.0001f), Tooltip("Height difference in local units at which a height-based density saturates to +/-1.")]
         public float densityBand = 2f;

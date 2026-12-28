@@ -6,7 +6,21 @@ RWStructuredBuffer<float4> _Features;
 RWStructuredBuffer<uint> _Links;
 RWStructuredBuffer<uint> _DualValues;
 RWStructuredBuffer<float3> _DualNormals;
-int _Size, _MaxSide;
+int _Size, _MaxSide, _LodSide;
+
+// Every painted block overlapped by a parent must permit its collapse.
+int LeafLimit(int3 p,int side)
+{
+    int3 start=p/_LodSide-_LodMin;
+    int limit=_Lods[Index3(start,_LodSize)];
+    if (side<=_LodSide) return limit;
+    int span=side/_LodSide;
+    [loop] for (int z=0;z<span;z++)
+    [loop] for (int y=0;y<span;y++)
+    [loop] for (int x=0;x<span;x++)
+        limit=min(limit,_Lods[Index3(start+int3(x,y,z),_LodSize)]);
+    return limit;
+}
 float _DualError;
 
 float3x3 Outer(float3 a)
@@ -21,7 +35,7 @@ void FitNodes(uint id : SV_DispatchThreadID)
     int3 p = NodePosition(id,_Size);
     if (_Size > 1)
     {
-        int lod = _Lods[Index3(p/_ChunkSide-_LodMin,_LodSize)];
+        int lod = LeafLimit(p,_Size);
         if (_Size > (1 << max(0,lod))) return;
         int child = _Size/2;
         for (uint k=0; k<8; ++k)

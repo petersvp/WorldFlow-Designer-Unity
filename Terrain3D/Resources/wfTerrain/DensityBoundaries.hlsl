@@ -17,13 +17,17 @@ void WriteSurface(Block block, Vertex a, Vertex b, Vertex c)
     uint dst;
     _Args.InterlockedAdd(slot*16,3,dst);
 #if !defined(WF_COUNT_ONLY) && !defined(WF_CONTOUR_COUNT)
+#ifndef WF_TILE
     dst = PhysicalVertex(dst+_Args.Load(slot*16+8));
+#endif
     if (dst+2 >= _Capacity) return;
     _Vertices[dst] = a; _Vertices[dst+1] = b; _Vertices[dst+2] = c;
+    #ifndef WF_TILE
     if (_ResidentChunks == 0)
     {
         _Indices[dst] = dst; _Indices[dst+1] = dst+1; _Indices[dst+2] = dst+2;
     }
+    #endif
 #endif
 }
 

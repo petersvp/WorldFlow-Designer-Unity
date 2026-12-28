@@ -12,6 +12,7 @@ namespace PiDev.WorldFlow.Terrain
         internal virtual VolumeFieldSettings VolumeSettings => null;
         bool DensityBake => VolumeSettings != null && !VolumeSettings.UseResident;
         public TerrainCommonSettings commonSettings = new();
+        [HideInInspector] public TerrainLodPaint lodPaint=new();
 
         [Tooltip("Terrain-object-local convex hull cutters and mask behavior for this terrain.")]
         public ClippingSettings clippingSettings = new();
@@ -20,7 +21,6 @@ namespace PiDev.WorldFlow.Terrain
         [System.NonSerialized] System.Collections.Generic.List<Bounds> dirtyRegions;
         [System.NonSerialized] bool requested;
         [System.NonSerialized] Vector3? editFocus;
-        public bool FullBakeRequested => requested;
         [System.NonSerialized] bool ready;
         [System.NonSerialized] int submittedFrame = -1;
         [SerializeField, HideInInspector] Mesh bakedMesh;
@@ -33,9 +33,19 @@ namespace PiDev.WorldFlow.Terrain
             hiddenBake = null;
         }
 
-        /// <summary>Coalesce runtime resident rebuilds until LateUpdate, including in Manual mode.</summary>
+        /// <summary>Coalesce runtime rebuilds until LateUpdate. In edit mode only the live preview is invalidated.</summary>
         public void RequestMeshing()
         {
+#if UNITY_EDITOR
+            if (!Application.IsPlaying(gameObject))
+            {
+                previewDirty=true;
+                if (liveEditing) UnityEditor.SceneView.RepaintAll();
+                else if (ChunkDebug.Enabled) ChunkDebug.Log(this,"Unbounded edit • waiting for explicit Bake");
+                return;
+            }
+#endif
+            if (ChunkDebug.Enabled) ChunkDebug.Log(this,"Request full terrain");
             requested = true;
             editFocus=null;
             dirtyRegions?.Clear();
@@ -44,10 +54,11 @@ namespace PiDev.WorldFlow.Terrain
 
         /// <summary>Queue a changed terrain-local bounds (XZ for heightfields). Include the whole affected field
         /// region (including texture filtering). Sampling halos and shared edges are automatic.
-        /// Use the parameterless overload for global changes. EveryFrame defaults to full updates.
+        /// Global editor changes require the Bake button.
         /// Editor requests update baked chunk filters. Runtime requests use the active output path.</summary>
         public void RequestMeshing(Bounds localBounds)
         {
+            if (ChunkDebug.Enabled) ChunkDebug.Log(this,$"Request local {localBounds} • full pending={requested}");
             editFocus=localBounds.center;
             if (chunkGenerator!=null) chunkGenerator.brush=editFocus;
             if (requested) { QueueEditorChunkBake(); return; }
@@ -56,7 +67,8 @@ namespace PiDev.WorldFlow.Terrain
             QueueEditorChunkBake();
         }
 
-        public int LastRebuiltChunkCount => (ready ? resident : chunkGenerator ?? resident)?.RebuiltCount ?? 0;
+        [System.NonSerialized] int lastEditorRebuiltCount;
+        public int LastRebuiltChunkCount => (ready ? resident : chunkGenerator ?? resident)?.RebuiltCount ?? lastEditorRebuiltCount;
         public int ResidentChunkCount => (ready ? resident : chunkGenerator ?? resident)?.ChunkCount ?? 0;
 
         Vector3 ResolveOrigin(Camera camera)
@@ -135,8 +147,8 @@ namespace PiDev.WorldFlow.Terrain
             return generator.ReadMesh(commonSettings);
         }
 
-        /// <summary>Build owned [Meshes]/C(x,y,z) filters. All vertices remain terrain-local.
-        /// Runtime replacements are released on disable. The bounds overload reuses clean chunks.</summary>
+        /// <summary>Build all runtime chunk filters. In edit mode use the Bake button
+        /// for a full rebuild or the bounds overload for a local edit.</summary>
         public void BakeMeshFilter(Camera camera = null) => BakeChunkFilters(camera, false);
 
         public void BakeMeshFilter(Bounds localBounds, Camera camera = null)
@@ -149,16 +161,9 @@ namespace PiDev.WorldFlow.Terrain
 #if UNITY_EDITOR
         public void BakeWithDiagnostics(Camera camera)
         {
-            requested = true;
             ScheduleBake?.Invoke(this,camera,true);
         }
 
-        [ContextMenu("Bake Terrain to MeshFilter")]
-        protected void BakeInEditor()
-        {
-            var view = UnityEditor.SceneView.lastActiveSceneView;
-            BakeChunkFilters(view != null ? view.camera : null,!requested && dirtyRegions?.Count > 0);
-        }
 #endif
 
         protected void OnEnable()
@@ -168,6 +173,8 @@ namespace PiDev.WorldFlow.Terrain
 #endif
             lastInputs=Application.IsPlaying(gameObject) && commonSettings.terrainIsRuntimeDynamic ? InputSignature() : null;
             BindChunkBakes();
+            if (bakedMesh!=null && TryGetComponent<MeshFilter>(out var filter) && filter.sharedMesh==bakedMesh)
+                GeneratedMeshCollider.Bind(filter,bakedMesh);
             if (Application.IsPlaying(gameObject) && commonSettings.terrainIsRuntimeDynamic && commonSettings.updateMode == UpdateMode.OnAwake) RequestMeshing();
             if (bakedMesh != null && TryGetComponent<MeshRenderer>(out var renderer))
                 TerrainMesher.BindBaked(renderer, commonSettings);

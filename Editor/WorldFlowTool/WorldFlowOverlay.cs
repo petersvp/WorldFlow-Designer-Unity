@@ -99,6 +99,9 @@ namespace PiDev.WorldFlow.Editor
             {
                 CreateWFObjectsSingleButton(buttonStyle, canvas);
                 DrawObjectLayerFactory(canvasObject, buttonStyle);
+                if (canvasObject is PiDev.WorldFlow.FloorPlan.FloorPlanObject &&
+                    ToolbarButton("wfFloorPlan","Draw","Edit FloorPlan sketches",buttonStyle,ContentType.IconAndText))
+                    FloorPlanTool.Open(layer!=null?layer.gameObject:canvasObject.gameObject);
                 GUILayout.Space(CoreFactorySpacerWidth);
                 DrawCoreObjectsFactory(buttonStyle);
                 if (canvasObject is PiDev.WorldFlow.TileVox.TileVoxObject tiles &&
@@ -118,6 +121,9 @@ namespace PiDev.WorldFlow.Editor
                     terrain.BakeWithDiagnostics(null);
                 }
             }
+            ChunkDebug.Enabled=GUILayout.Toggle(ChunkDebug.Enabled,
+                WorldFlowIcons.Get("wfSurface","CDbg","Log terrain and TileVox requests, chunk IDs and meshing batches",ContentType.Text),
+                buttonStyle,GUILayout.ExpandWidth(false));
             EditorGUILayout.EndHorizontal();
         }
 

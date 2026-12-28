@@ -1,4 +1,8 @@
 #pragma kernel ClearField
+#pragma kernel HeightProgram WF_HEIGHT_PROGRAM
+#pragma kernel BrushHeight
+#pragma kernel BrushSurface
+#pragma kernel GraphHeightProgram WF_HEIGHT_PROGRAM WF_GRAPH_PROGRAM
 #pragma kernel RestoreField
 #pragma kernel BlendNoise
 #pragma kernel BlendImage
@@ -86,19 +90,18 @@ bool Locate(uint threadIndex, out uint address, out Chunk chunk, out int2 local)
     return all(local <= int2(chunk.cells) + _Halo);
 }
 
-float SmoothLower(float a, float b)
+float SmoothLower(float a, float b,float smoothing)
 {
-    if (_Smoothness <= 0) return min(a, b);
-    float t = saturate(1 - abs(a - b) / _Smoothness);
-    return min(a, b) - 0.25 * _Smoothness * t * t;
+    if (smoothing <= 0) return min(a, b);
+    float t = saturate(1 - abs(a - b) / smoothing);
+    return min(a, b) - 0.25 * smoothing * t * t;
 }
 
 // HeightfieldObject.LayerBlendMode. Zero divisors leave the accumulator unchanged.
-void Compose(uint address, float b, float coverage)
+float BlendHeight(float a,float b,float coverage,uint operation,float alpha,float smoothing)
 {
-    float a = _Heights[address];
     float result = b;
-    switch (_Blend)
+    switch (operation)
     {
         case 1: result = a + b; break;
         case 2: result = a - b; break;
@@ -106,11 +109,16 @@ void Compose(uint address, float b, float coverage)
         case 4: result = b == 0 ? a : a / b; break;
         case 5: result = min(a, b); break;
         case 6: result = max(a, b); break;
-        case 7: result = SmoothLower(a, b); break;
-        case 8: result = -SmoothLower(-a, -b); break;
+        case 7: result = SmoothLower(a, b,smoothing); break;
+        case 8: result = -SmoothLower(-a, -b,smoothing); break;
         case 9: result = abs(a - b); break;
     }
-    _Heights[address] = lerp(a, result, saturate(_Alpha * coverage));
+    return lerp(a, result, saturate(alpha * coverage));
+}
+
+void Compose(uint address,float b,float coverage)
+{
+    _Heights[address]=BlendHeight(_Heights[address],b,coverage,_Blend,_Alpha,_Smoothness);
 }
 
 [numthreads(GRID_THREADS,1,1)]
@@ -167,21 +175,27 @@ void BlendImage(uint id : SV_DispatchThreadID)
 }
 
 
+#ifdef WF_HEIGHT_PROGRAM
+#define PATCH_SIDE 8
+#define PATCH_PITCH (PATCH_SIDE+6)
+groupshared float patchHeight[PATCH_PITCH*PATCH_PITCH];
+#define SURFACE_DATA patchHeight
+#define SURFACE_PITCH PATCH_PITCH
+#else
+#define SURFACE_DATA _Heights
+#define SURFACE_PITCH _Pitch
+#endif
+
 float3 Surface(uint i, int2 grid, int scale, int stride)
 {
     float2 span = GridXZ((grid + stride) * scale) - GridXZ((grid - stride) * scale);
-    float dx = span.x > 0 ? (_Heights[i+stride] - _Heights[i-stride]) / span.x : 0;
-    float dz = span.y > 0 ? (_Heights[i+stride*_Pitch] - _Heights[i-stride*_Pitch]) / span.y : 0;
-    return float3(_Heights[i], dx, dz);
+    float dx = span.x > 0 ? (SURFACE_DATA[i+stride] - SURFACE_DATA[i-stride]) / span.x : 0;
+    float dz = span.y > 0 ? (SURFACE_DATA[i+stride*SURFACE_PITCH] - SURFACE_DATA[i-stride*SURFACE_PITCH]) / span.y : 0;
+    return float3(SURFACE_DATA[i], dx, dz);
 }
 
-[numthreads(GRID_THREADS,1,1)]
-void BuildVertices(uint id : SV_DispatchThreadID)
+Vertex GridVertex(uint i, Chunk chunk, int2 local)
 {
-    if (id >= _Count) return;
-    uint i; Chunk chunk; int2 local;
-    if (!Locate(id, i, chunk, local)) return;
-    if (any(local < 0) || any(local > int2(chunk.cells))) return;
     int2 grid = chunk.start + local;
     int s = chunk.scale;
     float3 surface = Surface(i, grid, s, 1);
@@ -204,14 +218,14 @@ void BuildVertices(uint id : SV_DispatchThreadID)
                     if (p0.y >= _Footprint.w) shift.y = odd.y;
                 }
                 grid += shift;
-                i += shift.x + shift.y * (int)_Pitch;
+                i += shift.x + shift.y * (int)SURFACE_PITCH;
                 surface = Surface(i, grid, s, 2);
             }
             else
             {
                 // Coarse cells use the (0,1)-(1,0) diagonal.
                 int2 delta = int2(odd.x, -odd.y);
-                int offset = delta.x + delta.y * (int)_Pitch;
+                int offset = delta.x + delta.y * (int)SURFACE_PITCH;
                 float3 coarse = (Surface(i-offset, grid-delta, s, 2) +
                                  Surface(i+offset, grid+delta, s, 2)) * 0.5;
                 surface = lerp(surface, coarse, blend);
@@ -227,16 +241,21 @@ void BuildVertices(uint id : SV_DispatchThreadID)
     v.uv = float4(p, 1, 1);
     v.weights = float4(1,0,0,0);
     v.ids = float4(0,1,2,3);
-    _Vertices[chunk.vertexBase + local.y * (chunk.cells.x + 1) + local.x] = v;
+    return v;
 }
 
 [numthreads(GRID_THREADS,1,1)]
-void BuildIndices(uint id : SV_DispatchThreadID)
+void BuildVertices(uint id : SV_DispatchThreadID)
 {
     if (id >= _Count) return;
     uint i; Chunk chunk; int2 local;
     if (!Locate(id, i, chunk, local)) return;
-    if (any(local < 0) || any(local >= int2(chunk.cells))) return;
+    if (any(local < 0) || any(local > int2(chunk.cells))) return;
+    _Vertices[chunk.vertexBase+local.y*(chunk.cells.x+1)+local.x]=GridVertex(i,chunk,local);
+}
+
+void WriteGridIndices(Chunk chunk,int2 local)
+{
     uint row = chunk.cells.x + 1;
     uint a = chunk.vertexBase + local.y * row + local.x;
     uint b = a + row, c = a + 1, d = b + 1;
@@ -259,6 +278,16 @@ void BuildIndices(uint id : SV_DispatchThreadID)
     _Indices[dst+3] = c; _Indices[dst+4] = b; _Indices[dst+5] = d;
 }
 
+[numthreads(GRID_THREADS,1,1)]
+void BuildIndices(uint id : SV_DispatchThreadID)
+{
+    if (id >= _Count) return;
+    uint i; Chunk chunk; int2 local;
+    if (!Locate(id, i, chunk, local)) return;
+    if (any(local < 0) || any(local >= int2(chunk.cells))) return;
+    WriteGridIndices(chunk,local);
+}
+
 #include "AdaptiveHeightfield.hlsl"
 #include "MaterialSlots.hlsl"
 
@@ -268,6 +297,11 @@ uint _RedBlend, _FixedWeights;
 
 #include "TerrainPalette.hlsl"
 #include "TerrainBrush.hlsl"
+#define WF_BRUSH_HEIGHT
+#include "BrushShapes.hlsl"
+#ifdef WF_HEIGHT_PROGRAM
+#include "HeightProgram.hlsl"
+#endif
 
 [numthreads(GRID_THREADS,1,1)]
 void SculptHeight(uint id : SV_DispatchThreadID)

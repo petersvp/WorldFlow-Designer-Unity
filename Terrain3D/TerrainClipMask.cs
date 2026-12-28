@@ -14,9 +14,11 @@ namespace PiDev.WorldFlow.Terrain
 
         internal class Hull
         {
+            public BrushClip mode;
             public Bounds bounds;
             public readonly List<Vector4> planes = new();
             public readonly List<Vector3> points = new();
+            public readonly HashSet<int> partitions=new();
         }
 
         readonly List<Core.Volume> sources = new();
@@ -56,12 +58,84 @@ namespace PiDev.WorldFlow.Terrain
                     }
                 if (enabled) Add(source.volume, owner.transform.worldToLocalMatrix * source.transform.localToWorldMatrix);
             }
+            brushes.Clear();
+            owner.lodPaint.BeginShapes();
+            foreach (var source in BrushSource.Sources(owner))
+            foreach (var shape in source.shapes.entries)
+            {
+                if (!shape.bound || !shape.visible || !(shape.main || shape.paintColor || shape.paintLod || shape.clip!=BrushClip.None)) continue;
+                var points=shape.GetHulls();
+                if (points.Count==0) continue;
+                Matrix4x4 matrix=owner.transform.worldToLocalMatrix*source.transform.localToWorldMatrix;
+                if (matrix.determinant==0) continue;
+                if (shape.clip!=BrushClip.None)
+                    Add(new BasicPointsVolume { hulls=new List<ConvexHullPoints>(points).ToArray() },matrix,shape.clip);
+                if (!shape.main && !shape.paintColor && !shape.paintLod) continue;
+                var pieces=new List<Hull>();
+                foreach (var part in points)
+                {
+                    var hull=new Hull();
+                    foreach (var v in part.vertices) hull.points.Add(matrix.MultiplyPoint3x4(v.position));
+                    BuildHull(hull);
+                    if (shape.paintLod) owner.lodPaint.AddShape(hull,shape.lod);
+                    pieces.Add(hull);
+                }
+                if (shape.main || shape.paintColor)
+                {
+                    if (pieces.Count>1 && owner.VolumeSettings!=null) MarkPartitions(pieces);
+                    brushes.Add((source.Layer is CanvasLayer ? source.Layer : null,shape,pieces));
+                }
+            }
+            brushes.Sort((a,b)=>a.shape.order.CompareTo(b.shape.order));
+            owner.lodPaint.EndShapes();
             Changed |= previous != Count;
             dirty |= Changed;
             return Count > 0 || !Inclusive || !settings.inclusiveClippingIsStrict;
         }
 
-        void Add(BasicPointsVolume volume, Matrix4x4 toTerrain)
+        internal readonly List<(CanvasElement layer,BrushShape shape,List<Hull> pieces)> brushes=new();
+
+        // Matching opposite loops bound a partition, not an exposed surface.
+        // Keep these planes as membership tests but exclude them from bevels.
+        static void MarkPartitions(List<Hull> pieces)
+        {
+            var candidates=new Dictionary<(Vector3Int,int),List<(Hull hull,int plane)>>();
+            Bounds bounds=pieces[0].bounds;
+            foreach (var piece in pieces) bounds.Encapsulate(piece.bounds);
+            float epsilon=bounds.size.magnitude*RelativeTolerance;
+            foreach (var hull in pieces)
+            for (int i=0;i<hull.planes.Count;i++)
+            {
+                var plane=hull.planes[i];
+                Vector3 center=default;
+                int count=0;
+                foreach (var p in hull.points)
+                    if (Mathf.Abs(Vector3.Dot(p-hull.bounds.center,plane)-plane.w)<=epsilon)
+                    { center+=p-bounds.center; count++; }
+                if (count<3) continue;
+                var key=(Vector3Int.RoundToInt(center/(count*epsilon)),count);
+                if (!candidates.TryGetValue(key,out var bucket)) candidates.Add(key,bucket=new());
+                foreach (var (other,index) in bucket)
+                {
+                    if (((Vector3)other.planes[index]+(Vector3)plane).sqrMagnitude>RelativeTolerance) continue;
+                    bool match=true;
+                    foreach (var p in hull.points)
+                    {
+                        if (Mathf.Abs(Vector3.Dot(p-hull.bounds.center,plane)-plane.w)>epsilon) continue;
+                        bool found=false;
+                        foreach (var q in other.points) if ((p-q).sqrMagnitude<=epsilon*epsilon) { found=true; break; }
+                        if (!found) { match=false; break; }
+                    }
+                    if (!match) continue;
+                    hull.partitions.Add(i);
+                    other.partitions.Add(index);
+                    break;
+                }
+                bucket.Add((hull,i));
+            }
+        }
+
+        void Add(BasicPointsVolume volume, Matrix4x4 toTerrain,BrushClip mode=BrushClip.Exact)
         {
             if (volume?.hulls == null) return;
             foreach (var source in volume.hulls)
@@ -70,6 +144,8 @@ namespace PiDev.WorldFlow.Terrain
                 if (vertices == null || vertices.Count == 0) continue;
                 if (Count == cache.Count) cache.Add(new Hull());
                 Hull hull = cache[Count++];
+                Changed |= hull.mode!=mode;
+                hull.mode=mode;
                 bool changed = hull.points.Count != vertices.Count || hull.planes.Count == 0;
                 if (hull.points.Count != vertices.Count) hull.points.Clear();
                 for (int i = 0; i < vertices.Count; i++)
@@ -90,7 +166,7 @@ namespace PiDev.WorldFlow.Terrain
 
         // Grow a tetrahedron by replacing the visible faces with a fan over their boundary.
         // Coordinates for plane tests are relative to the box center, including in the shader.
-        void BuildHull(Hull hull)
+        internal void BuildHull(Hull hull)
         {
             const string invalid = "A terrain cutter needs at least four non-coplanar points per hull.";
             hull.planes.Clear();

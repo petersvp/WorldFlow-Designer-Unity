@@ -5,3 +5,7 @@
 [submodule "PdNodeGraph"]
 	path = PdNodeGraph
 	url = https://github.com/Pi-Dev/Node-Graph-Toolkit-Unity.git
+[submodule "GlyphLoader-CFF2"]
+	path = GlyphLoader-CFF2
+	url = https://github.com/petersvp/GlyphLoader-CFF2.git
+	branch = develop

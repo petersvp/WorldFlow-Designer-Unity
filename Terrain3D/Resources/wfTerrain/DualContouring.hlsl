@@ -45,6 +45,7 @@ void GatherHermite(inout DcNode q, int3 p, bool merging)
             float3 n = merging ? -lerp(ConstraintGradient(low),ConstraintGradient(high),t)
                                : -lerp(Gradient(low),Gradient(high),t);
             if (dot(n,n) <= MinGradientSquared) n = float3(stepVector)*(a>0 ? 1 : -1);
+            if (!merging) BrushCrossing(Local(low),float3(stepVector)*_Voxel,a,b,t,n);
             AddPlane(q,float3(offset)+t*stepVector,normalize(n),weight);
         }
     }
@@ -105,8 +106,19 @@ bool SafeCollapse(int3 p, int child)
     // The sign at each edge, face and body midpoint must occur among
     // the corners of that same feature. This rules out hidden crossings.
     uint signs = 0;
+    // A geometrically flat leaf can still contain a painted color boundary.
+    uint firstTint = 0;
     [loop] for (uint j=0; j<27; ++j)
-        if (Value(p+Coord3(j,uint3(3,3,3))*child)>0) signs |= 1u<<j;
+    {
+        uint index = Address(p+Coord3(j,uint3(3,3,3))*child)*_FieldWords;
+        if (_AttributeWords>1)
+        {
+            uint tint = _Values[index+1]&0xffffffu;
+            if (j==0) firstTint = tint;
+            else if (tint!=firstTint) return false;
+        }
+        if (asfloat(_Values[index])>0) signs |= 1u<<j;
+    }
     if (signs == 0 || signs == 0x7ffffffu) return false;
     uint parent = 0;
     [loop] for (uint k=0; k<8; ++k)
@@ -133,22 +145,22 @@ bool SafeCollapse(int3 p, int child)
     return true;
 }
 
-// Aligned blocks are disjoint at a given level. Each thread may replace its
-// own first child after reading all eight, never a neighbor's child.
-[numthreads(THREADS,1,1)]
-void CollapseHermite(uint id : SV_DispatchThreadID)
+// Morton ordering puts each octet in consecutive lanes. One group owns
+// either eight independent octets or a full 4x4x4 subtree.
+#ifdef WF_DC_REDUCE
+groupshared DcNode localNodes[THREADS];
+int _LeafStride, _BrickSide, _GatherLeaves;
+
+void CollapseLocal(uint lane,int3 p,int child,uint laneStep)
 {
-    if (id >= _Count) return;
-    int3 p = NodePosition(id,_Size);
-    int level = _Lods[Index3(p/_ChunkSide-_LodMin,_LodSize)];
-    if (level < 0 || _Size > (1<<max(level,0))) return;
-    int child = _Size/2;
+    int level=LeafLimit(p,2*child);
+    if (level<0 || 2*child>(1<<max(level,0))) return;
     DcNode q = (DcNode)0;
-    q.solution.w = _Size;
+    q.solution.w = 2*child;
     [loop] for (uint k=0; k<8; ++k)
     {
         int3 offset = Corner(k)*child;
-        DcNode c = _Cells[CellAddress(p+offset)];
+        DcNode c = localNodes[lane+k*laneStep];
         if (c.solution.w != child) return;
         AddChild(q,c,offset);
     }
@@ -156,20 +168,17 @@ void CollapseHermite(uint id : SV_DispatchThreadID)
     {
         // Keep the open window rim at unit resolution; otherwise a flat sheet
         // can shrink by half a coarse cell at a boundary without neighboring leaves.
-        if (any(p == 0) || any(p+_Size == _Grid)) return;
+        if (any(p == 0) || any(p+2*child == _Grid)) return;
         if (!SafeCollapse(p,child)) return;
         float mse = SolveQef(q)*_Voxel*_Voxel;
         if (mse > _ContourError*_ContourError) return;
     }
-    _Cells[CellAddress(p)] = q;
+    localNodes[lane]=q;
 }
+#endif
 
-[numthreads(THREADS,1,1)]
-void ContourVertices(uint id : SV_DispatchThreadID)
+void StoreContourVertex(uint index,DcNode q)
 {
-    if (id >= _Count) return;
-    uint index = CellAddress(NodePosition(id,1));
-    DcNode q = _Cells[index];
     float side = q.solution.w;
     Vertex v = (Vertex)0;
     v.position.w = side;
@@ -217,6 +226,51 @@ void ContourVertices(uint id : SV_DispatchThreadID)
     q.mass = v.uv; q.normal = v.weights; q.solution = v.ids;
     _Cells[index] = q;
 }
+
+[numthreads(THREADS,1,1)]
+void ContourVertices(uint id : SV_DispatchThreadID)
+{
+    if (id>=_Count) return;
+    uint index=CellAddress(NodePosition(id,1));
+    StoreContourVertex(index,_Cells[index]);
+}
+
+#ifdef WF_DC_REDUCE
+[numthreads(THREADS,1,1)]
+void ReduceHermite(uint id : SV_DispatchThreadID,uint lane : SV_GroupIndex)
+{
+    uint width=_BrickSide*_BrickSide*_BrickSide;
+    uint logical=_First+id;
+    int3 offset=Corner(lane&7u);
+    if (_BrickSide==4) offset+=2*Corner(lane>>3);
+    int3 p=_NodeMin+(Coord3(logical/width,_NodeSize)*_BrickSide+offset)*_LeafStride;
+    bool valid=id<_Count;
+    DcNode q=(DcNode)0;
+    if (valid)
+    {
+        if (_GatherLeaves!=0)
+        {
+            q.solution.w=1;
+            GatherHermite(q,p,false);
+        }
+        else q=_Cells[CellAddress(p)];
+    }
+    localNodes[lane]=q;
+    GroupMemoryBarrierWithGroupSync();
+    if (valid && (lane&7u)==0) CollapseLocal(lane,p,_LeafStride,1);
+    GroupMemoryBarrierWithGroupSync();
+    if (_BrickSide==4 && valid && lane==0) CollapseLocal(lane,p,2*_LeafStride,8);
+    GroupMemoryBarrierWithGroupSync();
+    if (!valid) return;
+    uint index=CellAddress(p);
+    // Only the first cell of each brick can be read by a coarser reduction.
+    // Finalize the other cells now. Even a failed collapse must retain the
+    // first child's QEF so its parent can see the rejected size.
+    if (_LeafStride*_BrickSide<_MaxSide && logical%width==0)
+        _Cells[index]=localNodes[lane];
+    else StoreContourVertex(index,localNodes[lane]);
+}
+#endif
 
 uint LeafAt(int3 p)
 {

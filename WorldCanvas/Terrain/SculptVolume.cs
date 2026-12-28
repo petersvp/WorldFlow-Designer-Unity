@@ -156,6 +156,16 @@ namespace PiDev.WorldFlow.Terrain
             Prepare();
             var low=Vector3Int.CeilToInt((dab.bounds.min-origin)/spacing);
             var high=Vector3Int.FloorToInt((dab.bounds.max-origin)/spacing);
+            // A sub-voxel volume tip can lie entirely between lattice points.
+            // Give its nearest sample the brush center, still respecting the mask.
+            var extent=dab.bounds.extents;
+            bool small=!flat && (extent.x<=spacing || extent.y<=spacing || extent.z<=spacing);
+            var nearest=Vector3Int.RoundToInt((dab.bounds.center-origin)/spacing);
+            if (small)
+            {
+                low=Vector3Int.Min(low,nearest);
+                high=Vector3Int.Max(high,nearest);
+            }
             if (flat) low.y=high.y=0;
             var first=Vector3Int.FloorToInt((Vector3)low/Side);
             var last=Vector3Int.FloorToInt((Vector3)high/Side);
@@ -176,10 +186,22 @@ namespace PiDev.WorldFlow.Terrain
                 for (int x=min.x;x<=max.x;x++)
                 {
                     var q=dab.layerToTip.MultiplyPoint3x4(origin+new Vector3(x,y,z)*spacing);
-                    if (q.sqrMagnitude>=1) continue;
-                    float t=Mathf.Clamp01((1-q.magnitude)/Mathf.Max(.0001f,1-dab.hardness));
-                    float w=t*t*(3-2*t)*dab.opacity;
-                    if (mask!=null) w*=mask(q);
+                    if (small && x==nearest.x && y==nearest.y && z==nearest.z) q=Vector3.zero;
+                    float w=dab.opacity;
+                    if (dab.tip==VolumeTip.Spheroid)
+                    {
+                        if (q.sqrMagnitude>=1) continue;
+                        float t=Mathf.Clamp01((1-q.magnitude)/Mathf.Max(.0001f,1-dab.hardness));
+                        w*=t*t*(3-2*t);
+                        if (mask!=null) w*=mask(q);
+                    }
+                    else
+                    {
+                        // A constant cross-section preserves corners and flat end caps.
+                        if (Mathf.Abs(q.y)>1 || Mathf.Abs(q.x)>1 || Mathf.Abs(q.z)>1) continue;
+                        if (dab.tip==VolumeTip.Cylinder && q.x*q.x+q.z*q.z>1) continue;
+                        if (dab.tip==VolumeTip.ExtrudeImage && (mask==null || mask(q)<=dab.threshold)) continue;
+                    }
                     if (dab.turbulence>0)
                         w*=1-dab.turbulence*(.5f+.5f*Mathf.Sin(q.x*13+Mathf.Sin(7*q.z))*Mathf.Sin(q.y*11+q.z*17));
                     if (!(w>0)) continue;

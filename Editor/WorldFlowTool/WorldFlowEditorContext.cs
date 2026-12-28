@@ -10,7 +10,8 @@ namespace PiDev.WorldFlow.Editor
             None,
             Spline,
             Volume,
-            Shape
+            Shape,
+            FloorPlan
         }
 
         public WorldFlowCanvas Canvas;

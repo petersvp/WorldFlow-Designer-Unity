@@ -1,6 +1,5 @@
 using System.Collections.Generic;
 using PiDev.WorldFlow.Core;
-using PiDev.WorldFlow.Editor.UI;
 using PiDev.WorldFlow.Terrain;
 using UnityEditor;
 using UnityEditor.EditorTools;
@@ -11,12 +10,15 @@ namespace PiDev.WorldFlow.Editor
     [InitializeOnLoad]
     static partial class TerrainSculpt
     {
-        const int PreviewSide = 17, MapSide = 512;
-        const float FieldWidth = 48, MinRadius = .001f;
-        static bool lower, eraseShape, reduceLod;
+        const int PreviewSide = 17;
+        const float FieldWidth = 48, MinRadius = .001f, MinBrushRadius = .05f;
+        static bool lower, eraseShape;
+        static float lodTarget=1;
         static bool lod => channel==Channel.Lod;
         static int capture, group;
+        static Vector2 lastDabMouse;
         static readonly List<Vector3> samples=new();
+        static readonly List<(float entry,MeshFilter filter)> pickCandidates=new();
         static readonly List<int> indices=new();
         static readonly List<int> faces=new();
         static readonly float[] elevations=new float[PreviewSide*PreviewSide];
@@ -31,8 +33,21 @@ namespace PiDev.WorldFlow.Editor
         {
             AssemblyReloadEvents.beforeAssemblyReload += Release;
             EditorApplication.projectChanged += RefreshBrushes;
-            Selection.selectionChanged += Release;
+            Selection.selectionChanged += SelectionChanged;
             EditorApplication.playModeStateChanged += _ => Release();
+        }
+
+        public static void Disengage()
+        {
+            Release();
+            samples.TrimExcess();
+            indices.TrimExcess();
+            pickCandidates.TrimExcess();
+            faces.Clear();
+            faces.TrimExcess();
+            choices.Clear();
+            labels.Clear();
+            RefreshBrushes();
         }
 
         public static void Release()
@@ -43,6 +58,7 @@ namespace PiDev.WorldFlow.Editor
             ClearThumbnails();
             ClearBrushPreviews();
             ClearMask();
+            pickCandidates.Clear();
             samples.Clear();
             indices.Clear();
             if (tip != null) Object.DestroyImmediate(tip);
@@ -52,11 +68,28 @@ namespace PiDev.WorldFlow.Editor
         static bool Paint(CanvasLayer layer) => layer is HeightfieldPaintLayer ||
             layer is PaintDensityFieldLayer || layer is PaintHermiteLayer;
 
+        static bool Editable(CanvasLayer layer,TerrainFieldObject owner) =>
+            CanSculpt(layer,owner) && layer.isEnabled;
+
+        static bool CanSculpt(CanvasLayer layer,TerrainFieldObject owner)
+        {
+            if (owner==null || layer==null || !layer.isActiveAndEnabled ||
+                layer.IsLocked() || layer.GetComponentInParent<TerrainFieldObject>()!=owner) return false;
+            return (owner is DualContouringObject && layer is PaintHermiteLayer) ||
+                   (owner is DensityFieldObject && layer is PaintDensityFieldLayer) ||
+                   (owner is HeightfieldObject && layer is HeightfieldPaintLayer);
+        }
+
+        static void SelectionChanged()
+        {
+            Release();
+            WorldFlowEditor.RefreshContext();
+        }
+
         static VolumeFieldSettings VolumeSettings(TerrainFieldObject owner) =>
             owner is DensityFieldObject d ? d.densityFieldSettings : ((DualContouringObject)owner).dualContouringSettings;
 
-        static Texture2D Map(TerrainFieldObject owner) => owner is HeightfieldObject h ?
-            h.heightfieldSettings.lodMap : VolumeSettings(owner).resolutionMap;
+
 
         static GUIContent Label(string text,string hint) => WorldFlowIcons.Get("wfSurface",text,hint,ContentType.Text);
 
@@ -68,19 +101,40 @@ namespace PiDev.WorldFlow.Editor
             CanvasLayer layer=null;
             var selected=Selection.activeGameObject;
             if (selected!=null) layer=selected.GetComponentInParent<CanvasLayer>();
-            if (layer==null || layer.GetType()!=type || layer.GetComponentInParent<TerrainFieldObject>()!=owner)
+            if (!CanSculpt(layer,owner))
             {
                 layer=null;
                 foreach (var candidate in owner.GetComponentsInChildren<CanvasLayer>())
-                    if (candidate.GetType()==type && candidate.GetComponentInParent<TerrainFieldObject>()==owner &&
-                        candidate.isEnabled && candidate.isActiveAndEnabled && !candidate.IsLocked())
-                    { layer=candidate; break; }
+                {
+                    if (!CanSculpt(candidate,owner)) continue;
+                    if (layer==null || candidate.isEnabled) layer=candidate;
+                    if (candidate.isEnabled) break;
+                }
             }
             if (layer==null) layer=WorldFlowCanvasEditor.CreateCanvasLayer(owner,"Sculpt",type);
-            if (layer==null) return;
+            ActivatePaint(owner,layer);
+        }
+
+        static void ActivatePaint(TerrainFieldObject owner,CanvasLayer layer)
+        {
+            if (!CanSculpt(layer,owner)) return;
+            if (!layer.isEnabled)
+            {
+                using var serialized=new SerializedObject(layer);
+                serialized.FindProperty(nameof(CanvasLayer.isEnabled)).boolValue=true;
+                serialized.ApplyModifiedProperties();
+            }
             Selection.activeGameObject=layer.gameObject;
+            EngageBrush(owner,layer);
+        }
+
+        static void EngageBrush(TerrainFieldObject owner,CanvasLayer layer)
+        {
             WorldFlowEditor.RefreshContext();
+            if (ToolManager.activeContextType==typeof(WorldFlowToolContext))
+                WorldFlowEditor.SetActiveCoreObjectTool(WorldFlowEditorContext.CoreObjectTool.None);
             if (ToolManager.activeToolType!=typeof(WorldFlowTool)) ToolManager.SetActiveTool<WorldFlowTool>();
+            if (ChunkDebug.Enabled) ChunkDebug.Log(owner,$"Brush engaged • {layer.GetType().Name} • {layer.name}");
             WorldFlowSubToolOverlay.ShowBrush();
             SceneView.RepaintAll();
         }
@@ -95,105 +149,144 @@ namespace PiDev.WorldFlow.Editor
                 return true;
             }
             if (!Paint(context.Layer)) return false;
+            if (ToolManager.activeToolType!=typeof(WorldFlowTool))
+            {
+                EditorGUILayout.HelpBox("To sculpt, you must be in WorldFlow Mode.",MessageType.Info);
+                if (GUILayout.Button("Start sculpting"))
+                    EngageBrush(owner,context.Layer);
+                return true;
+            }
             DrawBrush(context.Layer,owner,false);
             return true;
         }
 
-        static void DrawLod(WfToolbar bar,TerrainFieldObject owner)
+        static void DrawLod(TerrainFieldObject owner)
         {
-            if (Map(owner)==null)
+            if (owner is not HeightfieldObject)
             {
-                if (GUILayout.Button(Label("New LOD map","Create a writable linear texture asset")))
+                var settings=VolumeSettings(owner);
+                var mode=(TerrainLodMode)EditorGUILayout.EnumPopup("LOD paint",settings.lodMode);
+                if (mode!=settings.lodMode)
                 {
-                    var path = EditorUtility.SaveFilePanelInProject("LOD Map",owner.name+" LOD","asset","Choose a map location");
-                    if (path.Length > 0 && AssetDatabase.LoadMainAssetAtPath(path)==null)
-                    {
-                        var map = new Texture2D(MapSide,MapSide,TextureFormat.RGBA32,false,true) {wrapMode=TextureWrapMode.Clamp};
-                        map.SetPixels32(new Color32[MapSide*MapSide]);
-                        map.Apply();
-                        AssetDatabase.CreateAsset(map,path);
-                        Undo.RecordObject(owner,"Assign LOD map");
-                        if (owner is HeightfieldObject h) h.heightfieldSettings.lodMap=map;
-                        else VolumeSettings(owner).resolutionMap=map;
-                        EditorUtility.SetDirty(owner);
-                        owner.RequestMeshing();
-                    }
+                    Undo.RecordObject(owner,"LOD paint mode");
+                    settings.lodMode=mode;
+                    EditorUtility.SetDirty(owner);
                 }
-                return;
             }
-            if (!Map(owner).isReadable || !AssetDatabase.GetAssetPath(Map(owner)).EndsWith(".asset"))
+            var range=owner is HeightfieldObject h ? h.heightfieldSettings.lodRange : VolumeSettings(owner).lodRange;
+            float step=owner is HeightfieldObject height ? height.heightfieldSettings.meshSampleSpacing : VolumeSettings(owner).voxelSize;
+            float oldMin=range.minSpacing>0 ? range.minSpacing : step;
+            float oldMax=range.maxSpacing>0 ? range.maxSpacing : step*(1<<owner.commonSettings.maxLOD);
+            float minimum=EditorGUILayout.FloatField("Min spacing (u)",oldMin);
+            float maximum=EditorGUILayout.FloatField("Max spacing (u)",oldMax);
+            if (float.IsFinite(minimum) && float.IsFinite(maximum) && (minimum!=oldMin || maximum!=oldMax))
             {
-                bar.Label("Assign a readable texture .asset to paint");
-                return;
+                Undo.RecordObject(owner,"LOD spacing");
+                if (minimum!=oldMin) range.minSpacing=Mathf.Clamp(minimum,0,step);
+                if (maximum!=oldMax) range.maxSpacing=maximum<=0 ? 0 : Mathf.Max(maximum,step);
+                EditorUtility.SetDirty(owner);
             }
-            bar.BeginLayout();
-            const string add="Detail", remove="Reduce";
-            if (bar.Toggle(!reduceLod,Label(add,"Drag to paint. Shift reverses direction."),bar.CreateButtonStyle(EditorStyles.miniButtonLeft))) reduceLod=false;
-            if (bar.Toggle(reduceLod,Label(remove,"Drag to paint. Shift reverses direction."),bar.CreateButtonStyle(EditorStyles.miniButtonRight))) reduceLod=true;
-            bar.EndLayout();
+            lodTarget=EditorGUILayout.Slider(Label("Target LOD","−1 uses maximum spacing, 0 uses base spacing, +1 uses minimum spacing."),lodTarget,-1,1);
         }
 
         public static void SceneGUI(SceneView scene)
         {
             var e = Event.current;
             int id = GUIUtility.GetControlID(typeof(TerrainSculpt).GetHashCode(),FocusType.Passive);
-            if (capture != 0 && (e.rawType == EventType.MouseUp || e.type == EventType.Ignore))
+            bool end=capture!=0 && ((e.rawType==EventType.MouseUp && e.button==0) || e.type==EventType.Ignore);
+            try
             {
-                if (GUIUtility.hotControl == capture) GUIUtility.hotControl = 0;
-                Undo.CollapseUndoOperations(group);
-                capture = 0;
-                return;
+                if (!end || (e.type==EventType.MouseUp && capture==id && GUIUtility.hotControl==id))
+                    HandleBrush(scene,e,id);
             }
+            finally
+            {
+                if (end)
+                {
+                    if (GUIUtility.hotControl==capture) GUIUtility.hotControl=0;
+                    Undo.CollapseUndoOperations(group);
+                    capture=0;
+                }
+            }
+        }
+
+        static void HandleBrush(SceneView scene,Event e,int id)
+        {
             var context = WorldFlowEditor.context;
             if (context == null || context.Object is not TerrainFieldObject owner || owner == null || e.alt) return;
             float r=radius, power=lod ? 1 : owner is HeightfieldObject ? strength : densityStrength;
-            if (!float.IsFinite(r) || r<MinRadius || !float.IsFinite(power)) return;
+            if (!float.IsFinite(r) || r<MinBrushRadius || !float.IsFinite(power)) return;
             var layer = context.Layer;
-            if (owner.IsLocked() || layer == null || !layer.isEnabled || !layer.isActiveAndEnabled || layer.IsLocked() || !Paint(layer) || layer.GetComponentInParent<TerrainFieldObject>() != owner) return;
-            var map = lod ? Map(owner) : null;
-            if (lod && (map == null || !map.isReadable || !AssetDatabase.GetAssetPath(map).EndsWith(".asset"))) return;
-            if (e.type==EventType.ContextClick && (GUIUtility.hotControl==0 || GUIUtility.hotControl==id))
-            { e.Use(); return; }
+            if (!Editable(layer,owner)) return;
             if (e.type == EventType.Layout) { HandleUtility.AddDefaultControl(id); return; }
             if (e.type == EventType.MouseMove) { scene.Repaint(); return; }
-            if (e.type != EventType.Repaint && e.type != EventType.MouseDown && e.type != EventType.MouseDrag) return;
+            if (e.type != EventType.Repaint && e.type != EventType.MouseDown && e.type != EventType.MouseDrag &&
+                e.type != EventType.MouseUp) return;
+            if (e.type!=EventType.Repaint && e.button!=0) return;
             var t = owner.transform;
+            bool spatialLod=lod && owner is not HeightfieldObject && VolumeSettings(owner).lodMode==TerrainLodMode.Volume;
             bool volume=!lod && owner is not HeightfieldObject;
             bool planar=volume && stroke!=Stroke.Raycast;
+            var shapeTip=volume ? volumeTip : VolumeTip.Spheroid;
+            bool extruding=shapeTip!=VolumeTip.Spheroid;
+            bool imageTip=shapeTip==VolumeTip.ExtrudeImage || (!extruding && source==Source.Image);
+            bool noiseTip=volume && !extruding && source==Source.NoiseFlow;
             var ray=HandleUtility.GUIPointToWorldRay(e.mousePosition);
             Vector3 hit,normal;
+            Vector3 planeNormal=t.up;
             if (planar && capture==id)
             {
                 if (!strokePlane.Raycast(ray,out float distance)) return;
                 hit=ray.GetPoint(distance);
-                normal=strokePlane.normal;
+                normal=strokeSurfaceNormal;
             }
             else
             {
-                bool placed=HandleUtility.PlaceObject(e.mousePosition,out hit,out normal);
+                bool placed=owner is HeightfieldObject
+                    ? HandleUtility.PlaceObject(e.mousePosition,out hit,out normal)
+                    : PickVolume(owner,ray,out hit,out normal);
                 if (!placed) normal=t.up;
                 if (planar)
-                    normal=stroke switch { Stroke.XZ=>t.up, Stroke.YZ=>t.right, Stroke.XY=>t.forward, _=>normal };
+                    planeNormal=stroke switch { Stroke.XZ=>t.up, Stroke.YZ=>t.right, Stroke.XY=>t.forward, _=>normal };
                 if (!placed)
                 {
-                    if (volume && !planar) return;
-                    if (!new Plane(normal,t.position).Raycast(ray,out float distance)) return;
+                    if ((volume && (!planar || stroke==Stroke.Normal)) || spatialLod)
+                    {
+                        if (capture==id && e.type==EventType.MouseDrag) lastDab=Vector3.positiveInfinity;
+                        return;
+                    }
+                    if (!new Plane(planeNormal,t.position).Raycast(ray,out float distance)) return;
                     hit=ray.GetPoint(distance);
                 }
             }
             var p=t.InverseTransformPoint(hit);
-            bool erase=e.button==1 || (channel==Channel.Shape && eraseShape);
+            bool erase=e.control || (channel==Channel.Shape && eraseShape);
             bool sampleHeight=!volume && channel==Channel.Shape && setHeight && e.shift && !erase;
-            float amount=((lod ? reduceLod : lower) ^ e.shift ? -1 : 1)*Mathf.Abs(power);
-            var rotation=volume && snap ? Quaternion.FromToRotation(Vector3.up,t.InverseTransformDirection(normal)) : Quaternion.identity;
+            float amount=lod ? (e.shift ? -lodTarget : lodTarget) : ((lower ^ e.shift) ? -1 : 1)*Mathf.Abs(power);
+            var twist=extruding && shapeTip!=VolumeTip.Cylinder ? Quaternion.AngleAxis(brushAngle,Vector3.up) : Quaternion.identity;
+            var rotation=volume && snap ? Quaternion.FromToRotation(Vector3.up,t.InverseTransformDirection(normal))*twist : twist;
+            float shift=extruding ? brushOffset+TerrainExtrusion.CenterOffset(brushAnchor,brushDepth) : 0;
+            var size=new Vector3(r,extruding ? brushDepth*.5f : volume ? r*aspect : r,r);
             if (e.type == EventType.Repaint)
             {
                 using var scope = new Handles.DrawingScope(new Color(0,1,1,.4f),t.localToWorldMatrix);
+                if (extruding)
+                {
+                    var center=p+rotation*Vector3.up*shift;
+                    using var preview=new Handles.DrawingScope(t.localToWorldMatrix*Matrix4x4.TRS(center,rotation,size));
+                    PreviewExtrusion(shapeTip);
+                    return;
+                }
                 Handles.DrawWireDisc(p,rotation*Vector3.up,r);
                 if (!lod && layer is HeightfieldPaintLayer height)
                 {
                     float delta=channel!=Channel.Shape || erase || sampleHeight ? 0 : setHeight ? targetHeight-p.y : amount;
                     Preview(scene,owner,p,r,delta*height.alpha*opacity);
+                }
+                else if (spatialLod)
+                {
+                    Handles.DrawWireDisc(p,Vector3.forward,r);
+                    Handles.DrawWireDisc(p,Vector3.right,r);
                 }
                 else if (volume)
                 {
@@ -203,7 +296,6 @@ namespace PiDev.WorldFlow.Editor
                 }
                 return;
             }
-            if (e.button!=0 && e.button!=1) return;
             if (sampleHeight && capture==0)
             {
                 if (e.type==EventType.MouseDown && GUIUtility.hotControl==0 && HandleUtility.nearestControl==id)
@@ -215,35 +307,66 @@ namespace PiDev.WorldFlow.Editor
                 return;
             }
             if (opacity<=0 || (!erase && channel==Channel.Materials && Capacity(owner.commonSettings)==0) ||
-                (volume && (source==Source.NoiseFlow && brush.graph==null || source==Source.Image && brush.texture==null))) return;
+                (noiseTip && brush.graph==null) || (volume && imageTip && brush.texture==null)) return;
             if (e.type == EventType.MouseDown)
             {
                 if (GUIUtility.hotControl != 0 || HandleUtility.nearestControl != id) return;
                 GUIUtility.hotControl = capture = id;
-                if (planar) strokePlane=new Plane(normal,hit);
+                if (planar)
+                {
+                    strokePlane=new Plane(planeNormal,hit);
+                    strokeSurfaceNormal=normal;
+                }
                 lastDab=Vector3.positiveInfinity;
                 Undo.IncrementCurrentGroup();
                 group = Undo.GetCurrentGroup();
-                Undo.RegisterCompleteObjectUndo(lod ? (Object)map : layer,"WorldFlow brush");
+                Undo.RegisterCompleteObjectUndo(lod ? (Object)owner : layer,"WorldFlow brush");
             }
             if (capture != id || GUIUtility.hotControl != id) return;
+            bool release=e.type==EventType.MouseUp;
+            var mouse=e.mousePosition;
             e.Use();
             if (lod)
             {
-                PaintMap(owner,map,p,r,erase ? -1 : amount);
+                if (release && mouse==lastDabMouse) return;
+                if (!spatialLod) p.y=0;
+                bool initial=!float.IsFinite(lastDab.x);
+                float distance=initial ? 0 : Vector3.Distance(lastDab,p);
+                float stride=Mathf.Max(MinRadius,r*spacing);
+                if (!initial && distance<stride) return;
+                int steps=initial ? 1 : Mathf.Max(1,Mathf.FloorToInt(distance/stride));
+                if (spatialLod && steps>1)
+                    steps=Mathf.Clamp(Mathf.CeilToInt(Vector2.Distance(lastDabMouse,mouse)*EditorGUIUtility.pixelsPerPoint),1,steps);
+                for (int j=1;j<=steps;j++)
+                {
+                    Vector3 point=p;
+                    if (j<steps)
+                    {
+                        float f=(float)j/steps;
+                        if (spatialLod)
+                        {
+                            var sampleRay=HandleUtility.GUIPointToWorldRay(Vector2.Lerp(lastDabMouse,mouse,f));
+                            if (!PickVolume(owner,sampleRay,out var surface,out _)) continue;
+                            point=t.InverseTransformPoint(surface);
+                        }
+                        else point=Vector3.Lerp(lastDab,p,f);
+                    }
+                    PaintMap(layer,owner,point,r,erase ? 0 : amount);
+                }
+                lastDab=p;
+                lastDabMouse=mouse;
                 return;
             }
             if (!volume) p.y=0;
-            if ((p-lastDab).sqrMagnitude<r*r*spacing*spacing) return;
-            lastDab=p;
+            bool first=!float.IsFinite(lastDab.x);
+            if (release && (first || mouse==lastDabMouse)) return;
+            float interval=Mathf.Max(MinRadius,r*spacing);
+            float travel=first ? 0 : Vector3.Distance(lastDab,p);
+            if (!first && travel<interval) return;
             var activeBrush=brush;
-            if (volume && source!=Source.Image) activeBrush.texture=null;
-            if (!volume || source!=Source.NoiseFlow) activeBrush.graph=null;
-            var size=new Vector3(r,volume ? r*aspect : r,r);
-            var tipToOwner=Matrix4x4.TRS(p,rotation,size);
-            var tipToLayer=layer.transform.worldToLocalMatrix*t.localToWorldMatrix*tipToOwner;
-            var toTip=tipToLayer.inverse;
-            if (!volume) toTip.SetRow(1,Vector4.zero);
+            if (volume && !imageTip) activeBrush.texture=null;
+            if (!noiseTip) activeBrush.graph=null;
+            var ownerToLayer=layer.transform.worldToLocalMatrix*t.localToWorldMatrix;
             var settings=owner.commonSettings;
             bool fixedChannels=settings.materialMode==MeshingMaterialMode.FixedChannelSplatting;
             int slot=settings.materialMode==MeshingMaterialMode.MaterialSlots ? selectedSlot : materialId;
@@ -253,7 +376,7 @@ namespace PiDev.WorldFlow.Editor
                 for (int i=Capacity(settings);i<4;i++) mix[i]=0;
             bool absolute=!volume && setHeight;
             var dab=new TerrainDab {
-                layerToTip=toTip, bounds=TipBounds(tipToLayer),
+                tip=shapeTip, threshold=brushThreshold,
                 action=channel==Channel.Color ? BrushAction.Color : channel==Channel.Materials ? BrushAction.Material :
                     absolute ? BrushAction.SetHeight : BrushAction.Raise,
                 erase=erase, value=absolute ? targetHeight : amount,
@@ -279,51 +402,144 @@ namespace PiDev.WorldFlow.Editor
                 step=grid.voxelSize;
                 offset=grid.chunkingOffset;
             }
-            if (!data.Resolve(dab,!volume,step,offset,Mask(activeBrush))) return;
-            TerrainBakeQueue.TrackStroke(layer,owner);
+            var mask=Mask(activeBrush);
+            int count=first ? 1 : Mathf.Max(1,Mathf.FloorToInt(travel/interval));
+            bool raycast=volume && !planar;
+            // A depth discontinuity can be kilometers long but only a pixel wide.
+            if (raycast && count>1)
+                count=Mathf.Clamp(Mathf.CeilToInt(Vector2.Distance(lastDabMouse,mouse)*EditorGUIUtility.pixelsPerPoint),1,count);
+            int resolved=0;
+            Bounds dirty=default;
+            for (int i=1;i<=count;i++)
+            {
+                float fraction=(float)i/count;
+                var center=p;
+                var orientation=rotation;
+                if (i<count)
+                {
+                    if (raycast)
+                    {
+                        var intermediate=HandleUtility.GUIPointToWorldRay(Vector2.Lerp(lastDabMouse,mouse,fraction));
+                        if (!PickVolume(owner,intermediate,out var point,out var face)) continue;
+                        center=t.InverseTransformPoint(point);
+                        if (snap) orientation=Quaternion.FromToRotation(Vector3.up,t.InverseTransformDirection(face))*twist;
+                    }
+                    else center=Vector3.Lerp(lastDab,p,fraction);
+                }
+                var tipToOwner=Matrix4x4.TRS(center+orientation*Vector3.up*shift,orientation,size);
+                var tipToLayer=ownerToLayer*tipToOwner;
+                dab.layerToTip=tipToLayer.inverse;
+                if (!volume) dab.layerToTip.SetRow(1,Vector4.zero);
+                dab.bounds=TipBounds(tipToLayer,shapeTip);
+                if (!data.Resolve(dab,!volume,step,offset,mask)) continue;
+                var box=TipBounds(tipToOwner,shapeTip);
+                if (resolved++==0) dirty=box;
+                else dirty.Encapsulate(box);
+            }
+            lastDab=p;
+            lastDabMouse=mouse;
+            if (ChunkDebug.Enabled)
+            {
+                string action=dab.action==BrushAction.Raise && amount<0 ? "Lower" : dab.action.ToString();
+                ChunkDebug.Log(owner,$"Brush {action} • {resolved}/{count} dabs resolved at {p}");
+            }
+            if (resolved==0) return;
             EditorUtility.SetDirty(layer);
-            var dirty=TipBounds(tipToOwner);
             dirty.Expand(2*step);
-            owner.RequestMeshing(dirty);
+            TerrainBakeQueue.RequestStroke(layer,owner,dirty);
             scene.Repaint();
         }
 
-        static Bounds TipBounds(Matrix4x4 m)
+        // Generated chunks have MeshFilters without colliders. Test both sides so
+        // cave walls and overhangs remain pickable from inside the volume.
+        static bool PickVolume(TerrainFieldObject owner,Ray ray,out Vector3 hit,out Vector3 normal)
+        {
+            const float parallelTolerance=1e-6f;
+            owner.CollectSculptHits(ray,pickCandidates);
+            float nearest=float.PositiveInfinity;
+            normal=hit=default;
+            foreach (var (entry,filter) in pickCandidates)
+            {
+                if (entry>nearest) break;
+                var mesh=filter.sharedMesh;
+                if (mesh==null || !mesh.isReadable) continue;
+                var inverse=filter.transform.worldToLocalMatrix;
+                var origin=inverse.MultiplyPoint3x4(ray.origin);
+                // Keep the world ray parameter even under nonuniform scaling.
+                var direction=inverse.MultiplyVector(ray.direction);
+                float tolerance=parallelTolerance*direction.magnitude;
+                mesh.GetVertices(samples);
+                for (int slot=0;slot<mesh.subMeshCount;slot++)
+                {
+                    mesh.GetTriangles(indices,slot);
+                    for (int i=0;i<indices.Count;i+=3)
+                    {
+                        var a=samples[indices[i]];
+                        var ab=samples[indices[i+1]]-a;
+                        var ac=samples[indices[i+2]]-a;
+                        var n=Vector3.Cross(ab,ac);
+                        float det=Vector3.Dot(direction,n);
+                        if (det*det<=tolerance*tolerance*n.sqrMagnitude) continue;
+                        var offset=origin-a;
+                        float distance=-Vector3.Dot(offset,n)/det;
+                        if (distance<0 || distance>=nearest) continue;
+                        var cross=Vector3.Cross(offset,direction);
+                        float u=-Vector3.Dot(cross,ac)/det;
+                        float v=Vector3.Dot(cross,ab)/det;
+                        if (u<0 || v<0 || u+v>1) continue;
+                        nearest=distance;
+                        normal=inverse.transpose.MultiplyVector(det>0 ? -n : n).normalized;
+                    }
+                }
+            }
+            if (!float.IsFinite(nearest)) return false;
+            hit=ray.GetPoint(nearest);
+            return true;
+        }
+
+        static Bounds TipBounds(Matrix4x4 m,VolumeTip shape)
         {
             Vector3 extents=default;
-            for (int i=0;i<3;i++) extents[i]=((Vector3)m.GetRow(i)).magnitude;
+            for (int i=0;i<3;i++)
+            {
+                Vector3 row=m.GetRow(i);
+                extents[i]=shape switch
+                {
+                    VolumeTip.Spheroid=>row.magnitude,
+                    VolumeTip.Cylinder=>Mathf.Sqrt(row.x*row.x+row.z*row.z)+Mathf.Abs(row.y),
+                    _=>Mathf.Abs(row.x)+Mathf.Abs(row.y)+Mathf.Abs(row.z)
+                };
+            }
             return new Bounds(m.MultiplyPoint3x4(Vector3.zero),2*extents);
         }
 
-        static void PaintMap(TerrainFieldObject owner,Texture2D map,Vector3 p,float r,float amount)
+        static void PaintMap(CanvasLayer layer,TerrainFieldObject owner,Vector3 p,float r,float amount)
         {
-            Bounds b;
-            if (owner is HeightfieldObject h)
-            {
-                var range = h.heightfieldSettings.terrainBounds;
-                b = new Bounds(range.center,range.extents*2);
-            }
-            else b = VolumeSettings(owner).terrainBounds;
-            if (b.size.x<=0 || b.size.z<=0) return;
-            var scale = new Vector2(map.width/b.size.x,map.height/b.size.z);
-            var center = Vector2.Scale(new Vector2(p.x-b.min.x,p.z-b.min.z),scale);
-            var lo = Vector2Int.Max(Vector2Int.zero,Vector2Int.FloorToInt(center-scale*r));
-            var hi = Vector2Int.Min(new Vector2Int(map.width,map.height),Vector2Int.CeilToInt(center+scale*r));
+            var volume=owner is HeightfieldObject ? null : VolumeSettings(owner);
+            bool spatial=volume!=null && volume.lodMode==TerrainLodMode.Volume;
+            float step=volume!=null ? volume.voxelSize : ((HeightfieldObject)owner).heightfieldSettings.meshSampleSpacing;
+            float pitch=step*TerrainLodPaint.SampleStride;
             var imageBrush=brush;
             imageBrush.graph=null;
-            var mask=Mask(imageBrush);
-            for (int y=lo.y;y<hi.y;y++)
-            for (int x=lo.x;x<hi.x;x++)
+            if (opacity<=0 || !owner.lodPaint.Dab(p,r,pitch,spatial,amount,hardness,Mask(imageBrush),opacity)) return;
+            EditorUtility.SetDirty(owner);
+            float reach=r+pitch;
+            if (volume is DensityFieldSettings d && d.meshingMode==DensityFieldObject.MeshingMode.OctreeMarchingCubesTransvoxel)
             {
-                var q=new Vector3((x+.5f-center.x)/scale.x,0,(y+.5f-center.y)/scale.y)/r;
-                if (q.sqrMagnitude>=1) continue;
-                float t=Mathf.Clamp01((1-q.magnitude)/Mathf.Max(.0001f,1-hardness));
-                float w=opacity*t*t*(3-2*t)*(mask==null ? 1 : mask(q));
-                if (w>0) map.SetPixel(x,y,Color.white*Mathf.Clamp01(map.GetPixel(x,y).r+w*amount));
+                // A stride change can propagate one transition face per level.
+                float finest=d.lodRange.Finest(step,out int baseLevel);
+                int depth=d.lodRange.Levels(finest,baseLevel,owner.commonSettings.maxLOD);
+                reach+=d.chunkSize*(depth+1);
             }
-            map.Apply();
-            EditorUtility.SetDirty(map);
-            owner.RequestMeshing();
+            var extent=Vector3.one*reach;
+            if (!spatial && volume!=null)
+            {
+                p.y=volume.terrainBounds.center.y;
+                extent.y=volume.terrainBounds.extents.y;
+            }
+            var changed=new Bounds(p,extent*2);
+            TerrainBakeQueue.TrackLodStroke(owner,changed,group);
+            TerrainBakeQueue.RequestStroke(layer,owner,changed);
         }
 
         static void Rasterize(Vector3 a,Vector3 b,Vector3 c,Vector3 center,float radius)

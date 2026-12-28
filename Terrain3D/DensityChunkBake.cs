@@ -12,7 +12,6 @@ namespace PiDev.WorldFlow.Terrain
         readonly List<BoundsInt> touchedSamples = new();
         int[] previousLods;
         int previousMode, previousSide;
-        (Vector3,float,float,int,int,uint) previousWindow;
         float previousError, previousCrease;
         Vector3Int previousFirst;
         MeshingVertexChannels previousChannels;
@@ -29,13 +28,19 @@ namespace PiDev.WorldFlow.Terrain
 
         bool PlanChunkBake(TerrainFieldObject owner, List<Bounds> dirty)
         {
+            // Editor windows sample their own halos from source data. The previous
+            // GPU field, LOD window and mesh hierarchy do not define edit scope.
+            if (deferred)
+            {
+                FullChunkBake=dirty==null;
+                CollectTouchedSamples(dirty);
+                return !FullChunkBake;
+            }
             int algorithm = contour != null ? (int)contour.meshingMode : (int)densityMode;
             float error = contour != null ? contour.maxGeometricError : ((DensityFieldSettings)owner.VolumeSettings).dualError;
             float crease = contour != null ? contour.creaseAngle : 0;
             var channels = Channels(owner.commonSettings);
-            var window=(lodOrigin,lodRadius,lodSpacing,maxLevel,lodTexture!=null ? lodTexture.GetInstanceID() : 0,
-                lodTexture!=null ? lodTexture.updateCount : 0u);
-            bool local = (!deferred || previousWindow.Equals(window)) && dirty != null && previousLods != null && previousLods.Length == lods.Length &&
+            bool local = dirty != null && previousLods != null && previousLods.Length == lods.Length &&
                 previousFirst == firstVoxel && previousMode == algorithm && previousSide == n &&
                 previousError == error && previousCrease == crease && previousChannels == channels;
             if (local)
@@ -46,7 +51,6 @@ namespace PiDev.WorldFlow.Terrain
             {
                 if (previousLods == null || previousLods.Length != lods.Length) previousLods = new int[lods.Length];
                 Array.Copy(lods,previousLods,lods.Length);
-                previousWindow=window;
                 previousFirst = firstVoxel;
                 previousMode = algorithm;
                 previousSide = n;
@@ -54,19 +58,7 @@ namespace PiDev.WorldFlow.Terrain
                 previousCrease = crease;
                 previousChannels = channels;
             }
-            touchedSamples.Clear();
-            if (local)
-            {
-                foreach (var region in dirty)
-                {
-                    DirtySamples(region,out var low,out var high);
-                    // A change can switch the projected source anywhere in a connected column.
-                    if (high.y < 0 || low.y > grid.y) continue;
-                    if (CubicCuts) { low.y = 0; high.y = grid.y; }
-                    if (low.x <= high.x && low.y <= high.y && low.z <= high.z)
-                        touchedSamples.Add(new BoundsInt(low,high-low+Vector3Int.one));
-                }
-            }
+            CollectTouchedSamples(local ? dirty : null);
 
             // Dual and Hermite cells span chunk boundaries. Positive-side owners
             // also consult the leaf immediately before their minimum corner.
@@ -96,6 +88,23 @@ namespace PiDev.WorldFlow.Terrain
                 }
             }
             return local;
+        }
+
+        void CollectTouchedSamples(List<Bounds> dirty)
+        {
+            touchedSamples.Clear();
+            if (dirty!=null)
+            {
+                foreach (var region in dirty)
+                {
+                    DirtySamples(region,out var low,out var high);
+                    // A change can switch the projected source anywhere in a connected column.
+                    if (high.y < 0 || low.y > grid.y) continue;
+                    if (CubicCuts) { low.y = 0; high.y = grid.y; }
+                    if (low.x <= high.x && low.y <= high.y && low.z <= high.z)
+                        touchedSamples.Add(new BoundsInt(low,high-low+Vector3Int.one));
+                }
+            }
         }
 
         bool Touches(Vector3Int start, bool incident)

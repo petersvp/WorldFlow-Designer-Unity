@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using PiDev.WorldFlow.Noise;
+using PiDev.WorldFlow.Noise.Graph;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -20,6 +22,16 @@ namespace PiDev.WorldFlow.Terrain
         bool ownsBakeShader;
         Texture2D heightLodMap;
         Vector4 lodRect;
+        TerrainLodPaint heightPaint;
+        float heightPitch;
+        int heightRevision;
+        void ReleaseLodTexture()
+        {
+            if (heightLodMap==null) return;
+            if (Application.isPlaying) UnityEngine.Object.Destroy(heightLodMap);
+            else UnityEngine.Object.DestroyImmediate(heightLodMap);
+            heightLodMap=null;
+        }
 
         public void ConfigureView(TerrainFieldObject owner,Camera camera,List<Bounds> edits)
         {
@@ -29,7 +41,6 @@ namespace PiDev.WorldFlow.Terrain
             if (owner is HeightfieldObject height)
             {
                 var settings = height.heightfieldSettings;
-                heightLodMap = settings.lodMap;
                 var pin = owner.commonSettings.meshOriginTransform;
                 if (pin != null && owner.commonSettings.meshOriginMode != MeshingOriginMode.ActiveCamera)
                 {
@@ -48,15 +59,15 @@ namespace PiDev.WorldFlow.Terrain
         {
             Vector2 xz = new(sample.uv.x,sample.uv.y);
             float distance = (xz-new Vector2(origin.x,origin.z)).magnitude;
-            int level = 0;
-            while (level < levels && distance >= lodDistance*(1<<level)) ++level;
+            int level=baseLod;
+            while (level < levels && distance >= lodDistance*(1<<(level-baseLod))) ++level;
             if (heightLodMap != null && heightLodMap.isReadable)
             {
-                float detail = heightLodMap.GetPixelBilinear(Mathf.Clamp01((xz.x-lodRect.x)/lodRect.z),
-                    Mathf.Clamp01((xz.y-lodRect.y)/lodRect.w)).r;
-                level = Math.Min(level,Mathf.RoundToInt((1-Mathf.Clamp01(detail))*levels));
+                float u=(xz.x-lodRect.x)/lodRect.z,v=(xz.y-lodRect.y)/lodRect.w;
+                if (u>=0 && u<=1 && v>=0 && v<=1)
+                    level=TerrainLodRange.Bias(level,heightLodMap.GetPixelBilinear(u,v).r,levels);
             }
-            return error*(1<<level);
+            return error*(1<<level)/(1<<baseLod);
         }
 
         // Full attribute equality preserves hard normals, tint seams, material cuts and UV splits.
@@ -79,6 +90,22 @@ namespace PiDev.WorldFlow.Terrain
             }
             Array.Resize(ref input,count);
             return (input,output);
+        }
+
+        Dictionary<NFLGraphNodeResult,NFLGraphRegisterGpuProgram> ownedPrograms;
+
+        int BindTerrainSamples(NFLGraphNodeResult result,int kernel,int count,out int node)
+        {
+            var previous=result.CachedProgram;
+            try { return result.BindSamples(shader,kernel,count,out node); }
+            finally
+            {
+                if (result.CachedProgram!=null && result.CachedProgram!=previous)
+                {
+                    ownedPrograms ??= new();
+                    ownedPrograms[result]=result.CachedProgram;
+                }
+            }
         }
 
         void OwnBakeShader()
@@ -229,7 +256,7 @@ namespace PiDev.WorldFlow.Terrain
             int kernel=ResolveKernel("ProbeVolume");
             shader.SetBuffer(kernel,"_ProbeOrigins",probeOrigins);
             shader.SetBuffer(kernel,"_Probes",probes);
-            int batch=graph.BindSamples(shader,kernel,total,out int node);
+            int batch=BindTerrainSamples(graph,kernel,total,out int node);
             shader.SetInt("_Node",node);
             for (int first=0;first<total;first+=batch)
             {

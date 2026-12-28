@@ -37,6 +37,7 @@ namespace PiDev.WorldFlow.Editor
             base.OnCreated();
             OnSelectionChanged();
             ToolManager.activeContextChanged += OnSelectionChanged;
+            ToolManager.activeToolChanged += OnSelectionChanged;
             WorldFlowEditor.CoreToolChanged += OnSelectionChanged;
             ShowRequested += ShowControls;
             Selection.selectionChanged += OnSelectionChanged;
@@ -45,6 +46,7 @@ namespace PiDev.WorldFlow.Editor
         public override void OnWillBeDestroyed()
         {
             ToolManager.activeContextChanged -= OnSelectionChanged;
+            ToolManager.activeToolChanged -= OnSelectionChanged;
             WorldFlowEditor.CoreToolChanged -= OnSelectionChanged;
             ShowRequested -= ShowControls;
             Selection.selectionChanged -= OnSelectionChanged;
@@ -67,7 +69,11 @@ namespace PiDev.WorldFlow.Editor
             {
                 EditorGUIUtility.labelWidth=LabelWidth;
                 EditorGUI.BeginChangeCheck();
-                if (CoreToolActive || !TerrainSculpt.DrawControls())
+                if (CoreToolActive && WorldFlowEditor.context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.FloorPlan)
+                    FloorPlanTool.Panel();
+                else if (CoreToolActive && WorldFlowEditor.context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
+                    VolumeTool.Panel();
+                else if (CoreToolActive || !TerrainSculpt.DrawControls())
                     EditorGUILayout.LabelField("TODO: Subtool for " + displayName,EditorStyles.wordWrappedLabel);
                 if (EditorGUI.EndChangeCheck()) SceneView.RepaintAll();
             }
@@ -88,6 +94,8 @@ namespace PiDev.WorldFlow.Editor
 
         static string ContextName(WorldFlowEditorContext context)
         {
+            if (CoreToolActive && context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
+                return "Volume • "+(context.Object!=null?context.Object.name:"WorldFlow");
             if (CoreToolActive) return context.ActiveCoreObjectTool.ToString();
             if (context.Object is TerrainFieldObject)
             {

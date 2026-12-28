@@ -1,5 +1,5 @@
 uint _Blend, _Node, _Volume, _RedBlend, _HasPalette;
-uint _ConstraintPass;
+uint _ConstraintPass, _SculptSurfaceOnly;
 uint _LayerTint, _TagChannel;
 float _Alpha, _Smoothness, _Frequency, _Amplitude, _Bias;
 float3 _Offset;
@@ -43,16 +43,16 @@ void InitField(uint id : SV_DispatchThreadID)
     WriteField(index,f);
 }
 
-float SmoothUnion(float a, float b)
+float SmoothUnion(float a, float b,float smoothing)
 {
-    if (_Smoothness <= 0) return max(a,b);
-    float t = saturate(1-abs(a-b)/_Smoothness);
-    return max(a,b) + 0.25*_Smoothness*t*t;
+    if (smoothing <= 0) return max(a,b);
+    float t = saturate(1-abs(a-b)/smoothing);
+    return max(a,b) + 0.25*smoothing*t*t;
 }
 
 // Positive is solid. Arithmetic happens before final saturation so partial additive
 // edits still contribute near the endpoints. Alpha blends toward full-strength CSG.
-void ComposeDensity(inout Field f, float value, float coverage)
+void ComposeLayer(inout Field f,float value,float coverage,uint operation,float alpha,float smoothing,uint tint)
 {
     float a = f.pointValue.w, b = clamp(value,-1,1), result = b;
     if (_ConstraintPass != 0)
@@ -63,23 +63,28 @@ void ComposeDensity(inout Field f, float value, float coverage)
         f.weights.x = saturate(coverage);
         return;
     }
-    switch (_Blend)
+    switch (operation)
     {
         case 1: result = max(a,b); break;
         case 2: result = min(a,b); break;
         case 3: result = min(a,-b); break;
         case 4: result = max(min(a,-b),min(-a,b)); break;
-        case 5: result = SmoothUnion(a,b); break;
-        case 6: result = -SmoothUnion(-a,-b); break;
-        case 7: result = -SmoothUnion(-a,b); break;
+        case 5: result = SmoothUnion(a,b,smoothing); break;
+        case 6: result = -SmoothUnion(-a,-b,smoothing); break;
+        case 7: result = -SmoothUnion(-a,b,smoothing); break;
         case 8: result = a+b; break;
         case 9: result = a-b; break;
         case 10: result = a*b; break;
     }
-    float opacity = saturate(coverage*_Alpha);
+    float opacity = saturate(coverage*alpha);
     f.pointValue.w = clamp(lerp(a,result,opacity),-1,1);
-    if (opacity > 0 && (_Blend == 0 || result != a)) f.tint = opacity >= 1 ? _LayerTint :
-        PackTint(lerp(TintRGB(f.tint),TintRGB(_LayerTint),opacity));
+    if (opacity > 0 && (operation == 0 || result != a)) f.tint = opacity >= 1 ? tint :
+        PackTint(lerp(TintRGB(f.tint),TintRGB(tint),opacity));
+}
+
+void ComposeDensity(inout Field f,float value,float coverage)
+{
+    ComposeLayer(f,value,coverage,_Blend,_Alpha,_Smoothness,_LayerTint);
 }
 
 void ColorField(inout Field f, float4 map, float coverage)
@@ -102,7 +107,7 @@ void SculptVolume(uint id : SV_DispatchThreadID)
     Field f = ReadField(index);
     if (f.pointValue.x < -1) return;
     SculptResult edit=SampleSculpt(Local(f.pointValue.xyz),true,true);
-    if (edit.shape.y>0)
+    if (_SculptSurfaceOnly==0 && edit.shape.y>0)
     {
         ComposeDensity(f,edit.shape.x/edit.shape.y,edit.shape.y);
         if (_HasPalette!=0) ColorField(f,float4(1,0,0,0),edit.shape.y);

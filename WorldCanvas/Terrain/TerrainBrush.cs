@@ -4,6 +4,14 @@ using UnityEngine;
 namespace PiDev.WorldFlow.Terrain
 {
     public enum VolumeImageMode { Height, ExtrudeAlpha, ExtrudeGrayscale }
+    public enum ExtrusionAnchor { Center, Base, Top }
+    public enum VolumeTip { Spheroid, Cylinder, Box, ExtrudeImage }
+
+    public static class TerrainExtrusion
+    {
+        public static float CenterOffset(ExtrusionAnchor anchor,float depth) =>
+            anchor==ExtrusionAnchor.Base ? depth*.5f : anchor==ExtrusionAnchor.Top ? -depth*.5f : 0;
+    }
     public enum BrushAction { Raise, SetHeight, Color, Material }
     public enum BrushBlend { Paint, Multiply, Add }
 
@@ -17,6 +25,8 @@ namespace PiDev.WorldFlow.Terrain
     public struct TerrainDab
     {
         public BrushAction action;
+        public VolumeTip tip;
+        public float threshold;
         public bool erase;
         public BrushBlend blend;
         public Matrix4x4 layerToTip;

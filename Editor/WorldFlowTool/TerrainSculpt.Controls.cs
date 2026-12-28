@@ -21,6 +21,10 @@ namespace PiDev.WorldFlow.Editor
         static Channel channel;
         static Stroke stroke;
         static Source source;
+        static VolumeTip volumeTip;
+        static ExtrusionAnchor brushAnchor;
+        static float brushDepth=4, brushOffset, brushAngle, brushThreshold=.5f;
+        const float HalfTurn=180;
         static TerrainBrush brush;
         static BrushBlend blend;
         static bool setHeight, snap=true;
@@ -29,6 +33,7 @@ namespace PiDev.WorldFlow.Editor
         static Vector4 weights=new(1,0,0,0);
         static int selectedSlot, materialId;
         static Plane strokePlane;
+        static Vector3 strokeSurfaceNormal;
         static Vector3 lastDab;
         static readonly Texture2D[] thumbnails=new Texture2D[HeightfieldPaletteSize];
         static readonly Texture2DArray[] arrays=new Texture2DArray[HeightfieldPaletteSize];
@@ -152,13 +157,25 @@ namespace PiDev.WorldFlow.Editor
         }
 
         // Slider limits are drag hints. Only an explicit numeric edit replaces the typed value.
-        static float RangeField(string name,float value,float min,float max,float floor=float.NegativeInfinity)
+        static float RangeField(string name,float value,float min,float max,float floor=float.NegativeInfinity,
+            float logScale=0)
         {
             using var row=new EditorGUILayout.HorizontalScope();
             EditorGUILayout.PrefixLabel(name);
             EditorGUI.BeginChangeCheck();
-            float dragged=GUILayout.HorizontalSlider(Mathf.Clamp(value,min,max),min,max);
-            if (EditorGUI.EndChangeCheck()) value=dragged;
+            float position=Mathf.Clamp(value,min,max);
+            if (logScale>0)
+            {
+                position=Mathf.Log(1+(position-min)/logScale);
+                float limit=Mathf.Log(1+(max-min)/logScale);
+                float dragged=GUILayout.HorizontalSlider(position,0,limit);
+                if (EditorGUI.EndChangeCheck()) value=dragged>=limit ? max : min+logScale*(Mathf.Exp(dragged)-1);
+            }
+            else
+            {
+                float dragged=GUILayout.HorizontalSlider(position,min,max);
+                if (EditorGUI.EndChangeCheck()) value=dragged;
+            }
             float typed=EditorGUILayout.FloatField(value,GUILayout.Width(FieldWidth));
             return float.IsFinite(typed) ? Mathf.Max(floor,typed) : value;
         }
@@ -191,6 +208,18 @@ namespace PiDev.WorldFlow.Editor
 
         static void DrawBrush(CanvasLayer layer,TerrainFieldObject owner,bool inspector)
         {
+            if (!CanSculpt(layer,owner))
+            {
+                EditorGUILayout.HelpBox(layer.IsLocked() ? "Unlock the layer or its parent to sculpt." :
+                    "Sculpting requires an active paint layer on a matching terrain.",MessageType.Info);
+                return;
+            }
+            if (!layer.isEnabled)
+            {
+                EditorGUILayout.HelpBox("This layer is hidden. Enable it to preview and paint.",MessageType.Info);
+                if (GUILayout.Button("Enable and sculpt")) ActivatePaint(owner,layer);
+                return;
+            }
             bool volume=owner is not HeightfieldObject;
             var settings=owner.commonSettings;
             var bar=new WfToolbar(BarHeight) { BackgroundStyle=new GUIStyle(GUIStyle.none) };
@@ -218,7 +247,7 @@ namespace PiDev.WorldFlow.Editor
                 GUILayout.FlexibleSpace();
                 bar.EndLayout();
             }
-            if (lod) DrawLod(bar,owner);
+            if (lod) DrawLod(owner);
             else if (channel==Channel.Shape)
             {
                 if (!eraseShape)
@@ -247,33 +276,55 @@ namespace PiDev.WorldFlow.Editor
                 Selection.activeGameObject=layer.gameObject;
                 StartSculpt(owner);
             }
+            if (volume && !inspector)
+            {
+                EditorGUI.BeginChangeCheck();
+                volumeTip=(VolumeTip)EditorGUILayout.EnumPopup("Shape",volumeTip);
+                if (EditorGUI.EndChangeCheck()) brushDetails=true;
+                if (volumeTip==VolumeTip.ExtrudeImage && brush.texture==null)
+                    EditorGUILayout.HelpBox("Choose a brush mask to extrude.",MessageType.Info);
+            }
             DrawBrushPalette(volume,inspector);
             if (inspector) return;
-            radius=RangeField("Radius (u)",radius,MinRadius,volume ? VolumeRadius : MaxRadius,MinRadius);
+            // Quarter travel is about 2 units, halfway about 18, then accelerate.
+            const float RadiusLogScale=.25f;
+            radius=RangeField("Radius (u)",radius,MinBrushRadius,MaxRadius,MinBrushRadius,RadiusLogScale);
             opacity=EditorGUILayout.Slider("Opacity (%)",opacity*Percent,0,Percent)/Percent;
-            hardness=EditorGUILayout.Slider("Hardness",hardness,0,1);
+            if (!volume || volumeTip==VolumeTip.Spheroid)
+                hardness=EditorGUILayout.Slider("Hardness",hardness,0,1);
             spacing=RangeField("Spacing / radius",spacing,MinAspect,1,MinRadius);
-            EditorGUILayout.HelpBox(lod ? "Right drag reduces detail. Shift reverses direction." :
-                channel==Channel.Shape && setHeight && !volume && !eraseShape ? "Shift-click samples height. Right drag erases." :
-                channel==Channel.Shape ? "Shift reverses raise/lower or fill/carve. Right drag erases." :
-                "Right drag erases this channel to reveal the layer below.",MessageType.None);
+            EditorGUILayout.HelpBox(lod ? "Negative is coarser, positive is finer. Shift flips the sign. Ctrl+left-click resets to zero." :
+                channel==Channel.Shape && setHeight && !volume && !eraseShape ? "Shift-click samples height. Ctrl+left-click erases." :
+                channel==Channel.Shape ? "Shift reverses raise/lower or fill/carve. Ctrl+left-click erases." :
+                "Ctrl+left-click erases this channel to reveal the layer below.",MessageType.None);
             EditorGUILayout.Space();
         }
 
         static void DrawBrushSource(bool volume)
         {
-            if (volume) source=(Source)EditorGUILayout.EnumPopup("Source",source);
-            if (volume && source==Source.NoiseFlow)
+            bool round=volume && volumeTip==VolumeTip.Spheroid;
+            if (round) source=(Source)EditorGUILayout.EnumPopup("Source",source);
+            if (round && source==Source.NoiseFlow)
                 brush.graph=(NFLGraphNodeResult)EditorGUILayout.ObjectField("NoiseFlow result",brush.graph,typeof(NFLGraphNodeResult),false);
-            else if (!volume || source==Source.Image)
+            else if (!volume || volumeTip==VolumeTip.ExtrudeImage || (round && source==Source.Image))
             {
                 brush.texture=(Texture2D)EditorGUILayout.ObjectField("Mask",brush.texture,typeof(Texture2D),false);
                 brush.alpha=EditorGUILayout.Toggle("Use alpha",brush.alpha);
             }
             if (volume)
             {
-                aspect=RangeField("Depth / radius",aspect,MinAspect,MaxAspect,MinRadius);
-                snap=EditorGUILayout.Toggle("Align to normal",snap);
+                if (round) aspect=RangeField("Depth / radius",aspect,MinAspect,MaxAspect,MinRadius);
+                else
+                {
+                    if (volumeTip==VolumeTip.ExtrudeImage)
+                        brushThreshold=EditorGUILayout.Slider("Threshold",brushThreshold,0,1);
+                    brushDepth=RangeField("Depth (u)",brushDepth,MinRadius,VolumeRadius,MinRadius);
+                    brushAnchor=(ExtrusionAnchor)EditorGUILayout.EnumPopup("Anchor",brushAnchor);
+                    brushOffset=RangeField("Offset (u)",brushOffset,-VolumeRadius,VolumeRadius);
+                    if (volumeTip!=VolumeTip.Cylinder)
+                        brushAngle=RangeField("Rotation (°)",brushAngle,-HalfTurn,HalfTurn);
+                }
+                snap=EditorGUILayout.Toggle(new GUIContent("Align to normal","Follow the surface normal. Plane strokes keep the initial surface orientation."),snap);
                 turbulence=EditorGUILayout.Slider("Turbulence",turbulence,0,1);
             }
         }
@@ -292,11 +343,16 @@ namespace PiDev.WorldFlow.Editor
             else
             {
                 Field("imageMode");
+                var elevation=data.FindProperty("elevation");
+                elevation.floatValue=RangeField("Elevation (u)",elevation.floatValue,-MaxHeight,MaxHeight);
                 if (data.FindProperty("imageMode").enumValueIndex!=0)
                 {
-                    Field("depth");
+                    Field("anchor");
+                    var depth=data.FindProperty("depth");
+                    depth.floatValue=RangeField("Depth (u)",depth.floatValue,MinRadius,VolumeRadius,MinRadius);
                     Field("threshold");
                 }
+                Field("imageBounds");
             }
             data.ApplyModifiedProperties();
         }

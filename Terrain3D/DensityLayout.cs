@@ -50,6 +50,11 @@ namespace PiDev.WorldFlow.Terrain
                 throw new ArgumentException("Density requires positive voxel and chunk sizes, density band and LOD distance.");
             bool octree = Transitions || Dual || (contour != null &&
                 contour.meshingMode == DualContouringObject.MeshingMode.AdaptiveDualContouring);
+            lodPaint=owner.lodPaint;
+            spatialLod=s.lodMode==TerrainLodMode.Volume;
+            lodPitch=voxel*TerrainLodPaint.SampleStride;
+            baseLod=0;
+            if (octree) voxel=s.lodRange.Finest(voxel,out baseLod);
             float requested = s.chunkSize / voxel;
             n = Math.Max(1,Mathf.RoundToInt(requested));
             if (octree)
@@ -109,16 +114,14 @@ namespace PiDev.WorldFlow.Terrain
             maxLevel = 0;
             if (octree)
             {
-                while (maxLevel < common.maxLOD && (1 << maxLevel) < tileSide) maxLevel++;
+                int limitLevels=s.lodRange.Levels(voxel,baseLod,common.maxLOD);
+                while (maxLevel < limitLevels && (1 << maxLevel) < tileSide) maxLevel++;
             }
-            if (maxLevel > 0 && s.resolutionMap != null && !s.resolutionMap.isReadable)
-                throw new ArgumentException("Enable Read/Write on the density resolution map.");
             if (deferred)
             {
                 lodOrigin=origin;
                 lodRadius=common.meshGenerationRadius;
                 lodSpacing=s.lodBaseDistance;
-                lodTexture=s.resolutionMap;
                 ClearWindowLevels();
                 cellJobs=0;
                 densityChunkCount=EstimatedCount(counts);
@@ -129,20 +132,13 @@ namespace PiDev.WorldFlow.Terrain
             for (int z = 0; z < counts.z; z++)
             for (int x = 0; x < counts.x; x++)
             {
-                int limit=ColumnLimit(s.resolutionMap,side,x,z);
                 for (int y = 0; y < counts.y; y++)
                 {
                     Vector3Int key = new(x,y,z);
                     Vector3 center = fieldMin + (Vector3)key * side + chunkExtent * 0.5f;
                     float distance2 = new Bounds(center, chunkExtent).SqrDistance(origin);
-                    int level = 0;
-                    float distance = s.lodBaseDistance;
-                    while (level < limit && distance2 >= distance * distance)
-                    {
-                        level++;
-                        distance *= 2;
-                    }
-                    lods[ChunkIndex(key)] = distance2 > radius2 ? -1 : level;
+                    lods[ChunkIndex(key)] = distance2 > radius2 ? -1 :
+                        RequestedLevel(new Bounds(center,chunkExtent),distance2,s.lodBaseDistance);
                 }
             }
 
@@ -194,23 +190,16 @@ namespace PiDev.WorldFlow.Terrain
             ScheduleNode(Vector3Int.zero, Mathf.NextPowerOfTwo(Math.Max(counts.x, Math.Max(counts.y, counts.z))));
         }
 
-        int ColumnLimit(Texture2D resolution,float chunkSize,int x,int z)
+        TerrainLodPaint lodPaint;
+        bool spatialLod;
+        float lodPitch;
+        int baseLod;
+        int RequestedLevel(Bounds area,float distance2,float distance)
         {
-            int limit = maxLevel;
-            if (maxLevel > 0 && resolution != null)
-            {
-                var map = resolution;
-                float detail = 0;
-                float u0=(fieldMin.x+x*chunkSize-bounds.min.x)*map.width/bounds.size.x;
-                float v0=(fieldMin.z+z*chunkSize-bounds.min.z)*map.height/bounds.size.z;
-                int u1=Math.Min(map.width,Mathf.CeilToInt(u0+chunkSize*map.width/bounds.size.x));
-                int v1=Math.Min(map.height,Mathf.CeilToInt(v0+chunkSize*map.height/bounds.size.z));
-                for (int v=Math.Max(0,Mathf.FloorToInt(v0)); v<v1; v++)
-                for (int u=Math.Max(0,Mathf.FloorToInt(u0)); u<u1; u++)
-                    detail = Mathf.Max(detail, map.GetPixel(u,v).r);
-                limit = Mathf.RoundToInt((1 - Mathf.Clamp01(detail)) * maxLevel);
-            }
-            return limit;
+            int level=Math.Min(baseLod,maxLevel);
+            while (level<maxLevel && distance2>=distance*distance) { ++level; distance*=2; }
+            if (maxLevel==0 || lodPaint.Empty || !Transitions) return level;
+            return TerrainLodRange.Bias(level,lodPaint.Sample(area,lodPitch,spatialLod),maxLevel);
         }
 
         static int EstimatedCount(Vector3Int size) =>
@@ -218,14 +207,11 @@ namespace PiDev.WorldFlow.Terrain
 
         Vector3 lodOrigin;
         float lodRadius,lodSpacing;
-        Texture2D lodTexture;
         readonly Dictionary<(Vector3Int,int),int> windowLevels=new();
-        readonly Dictionary<Vector2Int,int> columnLimits=new();
 
         void ClearWindowLevels()
         {
             windowLevels.Clear();
-            columnLimits.Clear();
         }
 
         // At pass k the coarsest legal level is the minimum of the requested
@@ -240,15 +226,7 @@ namespace PiDev.WorldFlow.Terrain
             var center=fieldMin+(Vector3)key*side+size*.5f;
             float d=new Bounds(center,size).SqrDistance(lodOrigin);
             if (d>lodRadius*lodRadius) return -1;
-            var column=new Vector2Int(key.x,key.z);
-            if (!columnLimits.TryGetValue(column,out int limit))
-            {
-                limit=ColumnLimit(lodTexture,side,key.x,key.z);
-                columnLimits.Add(column,limit);
-            }
-            int level=0;
-            float distance=lodSpacing;
-            while (level<limit && d>=distance*distance) { ++level; distance*=2; }
+            int level=RequestedLevel(new Bounds(center,size),d,lodSpacing);
             if (pass>0 && level>1)
                 foreach (var direction in directions)
                 {

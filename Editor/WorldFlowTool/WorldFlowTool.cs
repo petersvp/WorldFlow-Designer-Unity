@@ -17,12 +17,15 @@ namespace PiDev.WorldFlow.Editor
 
         public override void OnWillBeDeactivated()
         {
-            TerrainSculpt.Release();
+            TerrainLivePreview.Stop();
+            TerrainSculpt.Disengage();
         }
 
         public override void OnToolGUI(EditorWindow window)
         {
             if (window is not SceneView sceneView) return;
+            if (ToolManager.activeContextType==typeof(WorldFlowToolContext) &&
+                WorldFlowEditor.context?.ActiveCoreObjectTool is WorldFlowEditorContext.CoreObjectTool.Volume or WorldFlowEditorContext.CoreObjectTool.FloorPlan) return;
 
             TerrainSculpt.SceneGUI(sceneView);
         }

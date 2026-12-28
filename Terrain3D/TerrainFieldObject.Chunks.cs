@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using PiDev.WorldFlow.Core;
 using UnityEngine;
 #if UNITY_EDITOR
 using UnityEditor;
@@ -31,6 +32,10 @@ namespace PiDev.WorldFlow.Terrain
         }
 
         [SerializeField, HideInInspector] Transform meshRoot;
+        [NonSerialized] Transform activeBakeRoot;
+        [NonSerialized] bool publishingChunks;
+        public bool BakeRootLost => publishingChunks &&
+            (activeBakeRoot==null || activeBakeRoot!=meshRoot || activeBakeRoot.parent!=transform);
         [SerializeField, HideInInspector] List<ChunkView> chunkViews = new();
         [NonSerialized] TerrainMesher chunkGenerator;
         [NonSerialized] Dictionary<Vector3Int,ChunkView> chunkLookup;
@@ -76,6 +81,20 @@ namespace PiDev.WorldFlow.Terrain
         }
 
         public int SurfaceRevision { get; private set; }
+
+        public void CollectSculptHits(Ray ray,List<(float entry,MeshFilter filter)> candidates)
+        {
+            candidates.Clear();
+            foreach (var view in chunkViews)
+            {
+                var renderer=view.renderer;
+                if (renderer==null || !renderer.enabled || renderer.forceRenderingOff ||
+                    !renderer.gameObject.activeInHierarchy || view.filter==null) continue;
+                if (renderer.bounds.IntersectRay(ray,out float entry))
+                    candidates.Add((Mathf.Max(0,entry),view.filter));
+            }
+            candidates.Sort((a,b)=>a.entry.CompareTo(b.entry));
+        }
 
         public IEnumerable<(Mesh mesh,Texture2D displacement)> PreviewSources(Vector3 p,float radius)
         {
@@ -126,6 +145,7 @@ namespace PiDev.WorldFlow.Terrain
                 if (view.renderer != null && view.filter != null && view.filter.sharedMesh != null)
                 {
                     TerrainMesher.BindBaked(view.renderer,commonSettings,view.displacement);
+                    GeneratedMeshCollider.Bind(view.filter,view.filter.sharedMesh);
                     if (view.displacement!=null) view.renderer.localBounds=view.displacedBounds;
                 }
         }
@@ -157,6 +177,7 @@ namespace PiDev.WorldFlow.Terrain
 
         GameObject CreateMeshChild(string label, Transform parent)
         {
+            if (parent==null || BakeRootLost) throw new OperationCanceledException("Terrain mesh parent removed.");
             var child = new GameObject(label) { layer = gameObject.layer };
             child.transform.SetParent(parent,false);
             // Undo.RegisterCreatedObjectUndo(child,BakeAction);
@@ -168,7 +189,7 @@ namespace PiDev.WorldFlow.Terrain
 #if UNITY_EDITOR
             if (!Application.IsPlaying(gameObject))
             {
-                if (!localized) requested = true;
+                if (!localized || !(dirtyRegions?.Count>0)) return;
                 ScheduleBake?.Invoke(this,camera,false);
                 return;
             }
@@ -176,16 +197,18 @@ namespace PiDev.WorldFlow.Terrain
             TerrainMesher.Finish(BakeSteps(camera,localized,false,false));
         }
 
-        public IEnumerable<int> BakeSteps(Camera camera,bool localized,bool trace,bool deferred)
+        public IEnumerable<int> BakeSteps(Camera camera,bool localized,bool trace,bool deferred,ChunkDebug.DispatchLog dispatchLog=null)
         {
             var timer = trace ? System.Diagnostics.Stopwatch.StartNew() : null;
             bool playing = Application.IsPlaying(gameObject);
+            if (!playing && localized && !(dirtyRegions?.Count>0)) yield break;
             if (meshRoot != null && meshRoot.parent != transform)
                 throw new InvalidOperationException("The generated [Meshes] root was moved outside its terrain.");
             if (meshRoot == null && transform.Find(MeshRootName) != null)
                 throw new InvalidOperationException("An unrelated [Meshes] child already occupies the terrain output path.");
             if (!playing || chunkLookup == null)
             {
+                if (!playing) chunkViews.RemoveAll(view=>view.filter==null || view.renderer==null);
                 chunkLookup ??= new();
                 chunkLookup.Clear();
                 foreach (var view in chunkViews)
@@ -200,7 +223,9 @@ namespace PiDev.WorldFlow.Terrain
                 RestoreBake();
             }
             chunkGenerator ??= new TerrainMesher(baking:true,chunkBake:true);
-            var regions = localized && !requested && meshRoot != null ? dirtyRegions : null;
+            var log=dispatchLog ?? (ChunkDebug.Enabled ? new ChunkDebug.DispatchLog() : null);
+            chunkGenerator.dispatchLog=log;
+            var regions = localized && (!playing || (!requested && meshRoot!=null)) ? dirtyRegions : null;
             dirtyRegions = null;
             requested = false;
             bool finished = false;
@@ -219,7 +244,7 @@ namespace PiDev.WorldFlow.Terrain
                 double start = timer?.Elapsed.TotalMilliseconds ?? 0;
                 chunkGenerator.Generate(this,ResolveOrigin(camera),regions);
                 double generateMs = (timer?.Elapsed.TotalMilliseconds ?? 0) - start;
-                bool full = chunkGenerator.FullChunkBake;
+                bool full = playing ? chunkGenerator.FullChunkBake : !localized;
                 if (!full && chunkGenerator.RebuiltCount == 0) { finished = true; yield break; }
                 // Undo.RegisterCompleteObjectUndo(this,BakeAction);
                 if (meshRoot == null)
@@ -227,12 +252,15 @@ namespace PiDev.WorldFlow.Terrain
                     meshRoot = CreateMeshChild(MeshRootName,transform).transform;
                     temporaryRoot = playing;
                 }
+                activeBakeRoot=meshRoot;
+                publishingChunks=true;
                 // Migrate only a previous bake tracked by this component. Never
                 // clear an unrelated MeshFilter on the terrain or its children.
                 if (bakedMesh != null && TryGetComponent<MeshFilter>(out var old) && old.sharedMesh == bakedMesh)
                 {
                     // Undo.RecordObject(old,BakeAction);
                     old.sharedMesh = null;
+                    GeneratedMeshCollider.Bind(old,null);
                     restoreRootMesh = playing;
                     if (!playing) bakedMesh = null;
                 }
@@ -244,6 +272,14 @@ namespace PiDev.WorldFlow.Terrain
                 start = timer?.Elapsed.TotalMilliseconds ?? 0;
                 foreach (var wait in chunkGenerator.ReadChunks(commonSettings,(key,mesh) =>
                 {
+                    if (BakeRootLost)
+                    {
+                        if (mesh!=null)
+                        {
+                            if (playing) Destroy(mesh); else DestroyImmediate(mesh);
+                        }
+                        throw new OperationCanceledException("Terrain mesh parent removed.");
+                    }
                     if (mesh != null && mesh.vertexCount == 0)
                     {
                         if (playing) Destroy(mesh);
@@ -272,7 +308,12 @@ namespace PiDev.WorldFlow.Terrain
                     }
                     view.filter.gameObject.name = chunkGenerator.ChunkName(key);
                     ApplyChunk(view,mesh,playing);
-                })) yield return wait;
+                }))
+                {
+                    yield return wait;
+                    // Check before resuming the readback or worker iterator.
+                    if (BakeRootLost) yield break;
+                }
                 double readMs = (timer?.Elapsed.TotalMilliseconds ?? 0) - start;
                 if (full) RetireMissing(playing);
 #if UNITY_EDITOR
@@ -304,11 +345,24 @@ namespace PiDev.WorldFlow.Terrain
             }
             finally
             {
-                if (!finished)
+                if (BakeRootLost)
+                {
+                    dirtyRegions=null;
+                    editFocus=null;
+                    chunkViews.RemoveAll(view=>view.filter==null || view.renderer==null);
+                }
+                publishingChunks=false;
+                activeBakeRoot=null;
+                if (chunkGenerator!=null) chunkGenerator.dispatchLog=null;
+                if (dispatchLog==null && log!=null) ChunkDebug.Log(this,$"Mesher submitted {log}");
+                if (finished && !playing) lastEditorRebuiltCount = chunkGenerator.RebuiltCount;
+                if (!finished || !playing)
                 {
                     chunkGenerator?.Dispose();
                     chunkGenerator = null;
-                    requested = true;
+                    chunkLookup = null;
+                    activeKeys = null;
+                    if (playing) requested = true;
                 }
                 if (trace && chunkGenerator != null)
                 {
@@ -325,6 +379,9 @@ namespace PiDev.WorldFlow.Terrain
             if (!chunkLookup.TryGetValue(key,out var view) || !view.fixedSurface ||
                 view.filter==null || view.renderer==null || view.authored==null || view.filter.sharedMesh!=view.authored ||
                 view.authored.vertexCount!=chunkGenerator.CurrentVertexCount) return false;
+            // Shader-only height updates cannot move a cooked physics surface.
+            // Let the normal chunk path replace both meshes together.
+            if (!view.filter.TryGetComponent<MeshCollider>(out var collider) || collider.enabled) return false;
             const int width = TerrainMesher.MapWidth;
             if (view.displacement==null)
                 view.displacement=new Texture2D(width,pixels.Length/width,TextureFormat.RGBAFloat,false,true)
@@ -372,6 +429,7 @@ namespace PiDev.WorldFlow.Terrain
 #endif
             view.renderer.ResetLocalBounds();
             view.filter.sharedMesh = mesh;
+            GeneratedMeshCollider.Bind(view.filter,mesh);
             if (mesh == null) return;
             if (commonSettings.materialMode == MeshingMaterialMode.MaterialSlots)
                 view.renderer.sharedMaterials = commonSettings.materials.ToArray();
@@ -400,7 +458,8 @@ namespace PiDev.WorldFlow.Terrain
             if (meshRoot == null || view.filter == null || view.filter.transform.parent != meshRoot ||
                 view.filter.sharedMesh != null || view.renderer == null || view.renderer.gameObject != view.filter.gameObject) return false;
             GameObject child = view.filter.gameObject;
-            const int generatedComponents = 3; // Transform, MeshFilter, MeshRenderer
+            const int baseComponents = 3; // Transform, MeshFilter, MeshRenderer
+            int generatedComponents=baseComponents+(child.TryGetComponent<MeshCollider>(out _)?1:0);
             if (child.transform.childCount != 0 || child.GetComponents<Component>().Length != generatedComponents) return false;
 #if UNITY_EDITOR
             // Undo.DestroyObjectImmediate(child);
@@ -427,7 +486,10 @@ namespace PiDev.WorldFlow.Terrain
                 var view = chunkViews[i];
                 if (!view.overridden) continue;
                 if (view.filter != null && view.filter.sharedMesh == view.runtime)
+                {
                     view.filter.sharedMesh = view.authored;
+                    GeneratedMeshCollider.Bind(view.filter,view.authored);
+                }
                 if (view.runtime != null) Destroy(view.runtime);
                 view.runtime = null;
                 view.overridden = false;
@@ -453,7 +515,11 @@ namespace PiDev.WorldFlow.Terrain
                 temporaryRoot = false;
             }
             if (restoreRootMesh && bakedMesh != null && TryGetComponent<MeshFilter>(out var old) &&
-                old.sharedMesh == null) old.sharedMesh = bakedMesh;
+                old.sharedMesh == null)
+            {
+                old.sharedMesh = bakedMesh;
+                GeneratedMeshCollider.Bind(old,bakedMesh);
+            }
             restoreRootMesh = false;
         }
     }
