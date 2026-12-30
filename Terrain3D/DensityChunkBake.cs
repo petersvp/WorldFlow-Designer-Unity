@@ -28,12 +28,14 @@ namespace PiDev.WorldFlow.Terrain
 
         bool PlanChunkBake(TerrainFieldObject owner, List<Bounds> dirty)
         {
+            using var planTrace=new BakeTrace($"{owner.name} dirty={dirty?.Count ?? 0} deferred={deferred}");
             // Editor windows sample their own halos from source data. The previous
             // GPU field, LOD window and mesh hierarchy do not define edit scope.
             if (deferred)
             {
                 FullChunkBake=dirty==null;
                 CollectTouchedSamples(dirty);
+                planTrace.Result($"local={!FullChunkBake} deferred");
                 return !FullChunkBake;
             }
             int algorithm = contour != null ? (int)contour.meshingMode : (int)densityMode;
@@ -87,6 +89,7 @@ namespace PiDev.WorldFlow.Terrain
                     if (Touches(start,false)) nodeRegions.Add(new BoundsInt(start,Vector3Int.one*n));
                 }
             }
+            planTrace.Result($"local={local} jobs={bakeJobs.Count} cells={cellJobs} nodes={nodeRegions.Count}");
             return local;
         }
 
@@ -100,7 +103,8 @@ namespace PiDev.WorldFlow.Terrain
                     DirtySamples(region,out var low,out var high);
                     // A change can switch the projected source anywhere in a connected column.
                     if (high.y < 0 || low.y > grid.y) continue;
-                    if (CubicCuts) { low.y = 0; high.y = grid.y; }
+                    // McTest scans only within the independently meshed chunk.
+                    if (CubicCuts && !LegacyMcTest) { low.y = 0; high.y = grid.y; }
                     if (low.x <= high.x && low.y <= high.y && low.z <= high.z)
                         touchedSamples.Add(new BoundsInt(low,high-low+Vector3Int.one));
                 }
@@ -152,6 +156,20 @@ namespace PiDev.WorldFlow.Terrain
                 foreach (var step in ReadHeightChunks(settings,assign)) yield return step;
                 yield break;
             }
+            if (LegacyMcTest)
+            {
+                if (batchOwner==null || scheduled==0) yield break;
+#if UNITY_EDITOR
+                if (deferred && !Application.isPlaying && SystemInfo.supportsAsyncGPUReadback)
+                {
+                    foreach (var step in ReadMcSurfaces(settings,assign)) yield return step;
+                    yield break;
+                }
+#endif
+                using var worker=new ChunkMeshWorker(this,settings);
+                foreach (var step in worker.Pump(RunMcTest(worker,null),assign)) yield return step;
+                yield break;
+            }
             if (streamDensity)
             {
                 if (deferred && batchOwner!=null)
@@ -184,7 +202,7 @@ namespace PiDev.WorldFlow.Terrain
                 assign(key,mesh);
             }
             if (dispatchTimes != null && vertexCount > 0 && !hasGeometry)
-                Debug.LogWarning("The GPU emitted terrain triangles, but clipping or degenerate triangle removal discarded all of them.");
+                BakeTrace.Warning("The GPU emitted terrain triangles, but clipping or degenerate triangle removal discarded all of them.");
         }
     }
 }

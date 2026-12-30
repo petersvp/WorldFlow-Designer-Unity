@@ -5,6 +5,7 @@ struct Block
     int3 size;
     uint faces;
     uint first, count, side, outputIndex;
+    uint sampleFirst;
 };
 StructuredBuffer<Block> _Blocks;
 StructuredBuffer<uint> _Cases;
@@ -45,6 +46,13 @@ int FindCell(uint job, out Block c, out int3 p)
         else hi = mid;
     }
     c = _Blocks[lo];
+    if (_PackedField!=0)
+    {
+        packedMin=c.start;
+        packedBase=c.sampleFirst;
+        packedStep=c.faces==0 ? c.stride : c.stride/2;
+        packedSize=c.size*(c.faces==0 ? 1 : 2)+3;
+    }
     uint i = job-c.first;
     uint volume = c.size.x*c.size.y*c.size.z;
     if (i < volume)

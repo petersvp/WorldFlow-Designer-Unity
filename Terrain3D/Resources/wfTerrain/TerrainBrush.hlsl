@@ -11,6 +11,7 @@ StructuredBuffer<int4> _SculptPages;
 float4x4 _SculptGrid;
 uint _SculptHashMask, _SculptPalette;
 int _SculptSide, _SculptTileSize;
+int _DeferPaintTint;
 int3 _SculptTile;
 
 float4 SculptBytes(uint v)
@@ -37,6 +38,7 @@ int SculptAddress(int3 p,int2 cells)
     return -1;
 }
 
+#ifndef WF_PAGE_LOOKUP_ONLY
 struct SculptResult
 {
     float2 shape;
@@ -62,9 +64,12 @@ SculptResult SampleSculptGrid(float3 pos,bool volume,bool surface,int2 cells)
         SculptCell s=_SculptCells[address];
         result.shape+=a*float2(s.bias,s.coverage);
         if (!surface) continue;
-        result.attenuation+=a*SculptBytes(s.attenuation).rgb/255;
-        result.tint+=a*SculptBytes(s.tint).rgb/255;
-        result.ceilingLoss+=a*SculptBytes(s.ceilingLoss).rgb/255;
+        if (!_DeferPaintTint)
+        {
+            result.attenuation+=a*SculptBytes(s.attenuation).rgb/255;
+            result.tint+=a*SculptBytes(s.tint).rgb/255;
+            result.ceilingLoss+=a*SculptBytes(s.ceilingLoss).rgb/255;
+        }
         if (_SculptPalette!=0 && s.influence>0)
         {
             float amount=a*s.influence;
@@ -90,3 +95,4 @@ void ApplySurface(inout Vertex v,inout float3 tint,SculptResult s)
     tint=lerp(tint,min(1-s.ceilingLoss,tint*(1-s.attenuation)+s.tint),_Alpha);
     if (s.influence>0) BlendPalette(v,s.weights,s.influence,s.ids,0,_FixedWeights,_Alpha);
 }
+#endif

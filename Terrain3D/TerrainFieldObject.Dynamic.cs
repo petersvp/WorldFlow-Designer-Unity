@@ -24,7 +24,8 @@ namespace PiDev.WorldFlow.Terrain
             hash.Add(common.meshGenerationRadius);
             hash.Add(common.materialMode);
             hash.Add(common.vertexChannels);
-            hash.Add(common.maxLOD); hash.Add(lodPaint.Revision);
+            hash.Add(common.maxLOD); hash.Add(lodMode); hash.Add(planarLodMap); hash.Add(volumeLodMap);
+            if (CanPaintLod) hash.Add(lodPaint.Revision);
             hash.Add(common.updateMode);
             if (common.meshOriginMode==MeshingOriginMode.OriginObject && common.meshOriginTransform!=null)
                 hash.Add(common.meshOriginTransform.position);
@@ -54,7 +55,8 @@ namespace PiDev.WorldFlow.Terrain
                 hash.Add(s.voxelSize); hash.Add(s.densityBand); hash.Add(s.lodBaseDistance);
                 hash.Add(s.materialBoundaries); hash.Add(s.colorBoundaries);
                 hash.Add(s.UseResident); hash.Add(s.residentTriangleCapacity);
-                hash.Add(s.lodRange.minSpacing); hash.Add(s.lodRange.maxSpacing); hash.Add(s.lodMode);
+                hash.Add(s.lodRange.minSpacing); hash.Add(s.lodRange.maxSpacing);
+                if (s is DensityFieldSettings density) hash.Add(density.highQualityDensity);
                 if (s is DensityFieldSettings d) { hash.Add(d.meshingMode); hash.Add(d.dualError); }
                 if (s is DualContouringSettings dc)
                 {
@@ -63,6 +65,7 @@ namespace PiDev.WorldFlow.Terrain
             }
 
             hash.Add(clippingSettings.defaultClippingMode);
+            hash.Add(clippingSettings.precision);
             hash.Add(clippingSettings.inclusiveClippingIsStrict);
             if (clippingSettings.clippingVolumes!=null)
                 foreach (var hull in clippingSettings.clippingVolumes) Cutter(hull);

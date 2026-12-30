@@ -22,6 +22,37 @@ float3 ConstraintGradient(int3 p)
     return g;
 }
 
+// One oriented intersection per positive lattice edge, shared by every
+// incident cell. xyz is the surface normal, w is the fraction or -1.
+RWStructuredBuffer<float4> _HermiteEdges;
+
+[numthreads(THREADS,1,1)]
+void HermiteEdges(uint id : SV_DispatchThreadID)
+{
+    if (id>=_Count) return;
+    int3 p=NodePosition(id,1);
+    uint baseIndex=Address(p)*3;
+    float a=Value(p);
+    for (int axis=0;axis<3;axis++)
+    {
+        int3 direction=LatticeAxis(axis);
+        float4 edge=float4(0,0,0,-1);
+        if (p[axis]<_StorageMin[axis]+_StorageSize[axis])
+        {
+            float b=Value(p+direction);
+            if ((a>0)!=(b>0))
+            {
+                float t=EdgeFraction(a,b);
+                float3 n=-lerp(Gradient(p),Gradient(p+direction),t);
+                if (dot(n,n)<=MinGradientSquared) n=float3(direction)*(a>0 ? 1 : -1);
+                BrushCrossing(Local(p),float3(direction)*_Voxel,a,b,t,n);
+                edge=float4(normalize(n),t);
+            }
+        }
+        _HermiteEdges[baseIndex+axis]=edge;
+    }
+}
+
 void GatherHermite(inout DcNode q, int3 p, bool merging)
 {
     // Each of the twelve edges is oriented from the smaller lattice coordinate
@@ -33,19 +64,19 @@ void GatherHermite(inout DcNode q, int3 p, bool merging)
         {
             int3 offset = stepVector.zxy*(k&1) + stepVector.yzx*(k>>1);
             int3 low = p+offset, high = low+stepVector;
+            if (!merging)
+            {
+                float4 edge=_HermiteEdges[Address(low)*3+axis];
+                if (edge.w>=0) AddPlane(q,float3(offset)+edge.w*stepVector,edge.xyz,1);
+                continue;
+            }
             float a = Value(low), b = Value(high);
             if ((a>0) == (b>0)) continue;
-            float weight = 1;
-            if (merging)
-            {
-                weight = _ConstraintWeight*min(ReadField(Address(low)).weights.x,ReadField(Address(high)).weights.x);
-                if (weight <= 0) continue;
-            }
+            float weight = _ConstraintWeight*min(ReadField(Address(low)).weights.x,ReadField(Address(high)).weights.x);
+            if (weight <= 0) continue;
             float t = EdgeFraction(a,b);
-            float3 n = merging ? -lerp(ConstraintGradient(low),ConstraintGradient(high),t)
-                               : -lerp(Gradient(low),Gradient(high),t);
+            float3 n = -lerp(ConstraintGradient(low),ConstraintGradient(high),t);
             if (dot(n,n) <= MinGradientSquared) n = float3(stepVector)*(a>0 ? 1 : -1);
-            if (!merging) BrushCrossing(Local(low),float3(stepVector)*_Voxel,a,b,t,n);
             AddPlane(q,float3(offset)+t*stepVector,normalize(n),weight);
         }
     }

@@ -77,13 +77,20 @@ namespace PiDev.WorldFlow.Terrain
 
         static void Reserve(ref ComputeBuffer buffer, int count, int stride)
         {
-            if (buffer != null && buffer.count >= count) return;
+            if (buffer != null && buffer.count >= count)
+            {
+                BakeTrace.Log($"Reserve reused count={count} capacity={buffer.count} stride={stride}");
+                return;
+            }
+            BakeTrace.Log($"Reserve count={count} stride={stride} bytes={(long)count*stride} replacing={buffer?.count ?? 0}");
             if ((long)count * stride > SystemInfo.maxGraphicsBufferSize)
                 throw new InvalidOperationException("Terrain exceeds the GPU buffer limit. Reduce the region or increase sample spacing.");
             buffer?.Dispose();
             buffer = null;
             buffer = new ComputeBuffer(count, stride);
+            BakeTrace.Log($"Reserved bytes={(long)count*stride}");
         }
+       
 
         Dictionary<int,string> kernelNames;
 
@@ -289,15 +296,19 @@ namespace PiDev.WorldFlow.Terrain
                 while (ratio > HeightTileSide) { ratio *= 0.5f; Subdivision *= 2; }
             }
             Prepare();
+            shader.SetInt("_DeferPaintTint",chunkBake && owner.DirectPaint ? 1 : 0);
             bool clipmap = settings.meshingMode == Mode.GeometryClipmaps;
-            float pitch=settings.meshSampleSpacing*TerrainLodPaint.SampleStride;
-            if (heightPaint!=owner.lodPaint || heightRevision!=owner.lodPaint.Revision || heightPitch!=pitch)
+            float pitch=owner.LodMapPitch;
+            var paint=owner.CanPaintLod ? owner.lodPaint : null;
+            int revision=paint!=null ? System.HashCode.Combine(paint.Revision,owner.LodMapOrigin) : 0;
+            if (heightPaint!=paint || heightRevision!=revision || heightPitch!=pitch)
             {
                 ReleaseLodTexture();
-                heightPaint=owner.lodPaint;
-                heightRevision=heightPaint.Revision;
+                heightPaint=paint;
+                heightRevision=revision;
                 heightPitch=pitch;
-                heightLodMap=heightPaint.PlanarTexture(pitch,out lodRect);
+                lodRect=new Vector4(0,0,1,1);
+                heightLodMap=paint!=null ? paint.PlanarTexture(pitch,owner.LodMapOrigin,out lodRect) : null;
             }
             shader.SetVector("_LodRect",lodRect);
             shader.SetInt("_BaseLod",baseLod);
@@ -340,7 +351,7 @@ namespace PiDev.WorldFlow.Terrain
                 previousChannels != Channels(common) ||
                 materialMode != common.materialMode || materialCount != common.materials.Count ||
                 biomeError != settings.maxBiomeError ||
-                errorLimit != settings.maxGeometricError || lodDistance != settings.lodBaseDistance ||
+                errorLimit != settings.maxGeometricError || lodDistance != (owner.lodMode==TerrainLodMode.Manual ? float.MaxValue : settings.lodBaseDistance) ||
                 (clipmap && morphWidth != settings.clipmapMorphWidth)))
                 dirty = null;
             previousChannels = Channels(common);
@@ -350,7 +361,7 @@ namespace PiDev.WorldFlow.Terrain
             materialCount = common.materials.Count;
             biomeError = settings.maxBiomeError;
             errorLimit = settings.maxGeometricError;
-            lodDistance = settings.lodBaseDistance;
+            lodDistance = owner.lodMode==TerrainLodMode.Manual ? float.MaxValue : settings.lodBaseDistance;
             previousMatrix = owner.transform.localToWorldMatrix;
             previousFootprint = footprint;
             if (changed)
@@ -663,6 +674,13 @@ namespace PiDev.WorldFlow.Terrain
         /// <summary>CPU-facing output only. Caller owns the returned mesh.</summary>
         public Mesh ReadMesh(TerrainCommonSettings settings)
         {
+            if (densityOutput && LegacyMcTest)
+            {
+                if (batchOwner==null || scheduled==0) return new Mesh { name="Empty Terrain" };
+                var legacy=new List<Vertex>();
+                Finish(RunMcTest(null,legacy));
+                return BuildTriangleStream(settings,legacy.ToArray());
+            }
             if (densityOutput && streamDensity && bakeJobs.Count > 0)
             {
                 var combined = new List<Vertex>();
@@ -707,7 +725,13 @@ namespace PiDev.WorldFlow.Terrain
                     if (y < min || y > max) { cutHeight = true; break; }
                 }
             }
-            if (restrictView || mask.Count > 0 || cutHeight)
+            bool cutVolume=false;
+            if (densityOutput && LegacyMcTest && clipVolume)
+            {
+                foreach (var vertex in data)
+                    if (!bounds.Contains((Vector3)vertex.position+origin)) { cutVolume=true; break; }
+            }
+            if (restrictView || mask.Count > 0 || cutHeight || cutVolume)
             {
                 if (Slots) clippedSlots = new();
                 ClipBake(ref data, ref triangles, used, clippedSlots,cutHeight,edgeTags);

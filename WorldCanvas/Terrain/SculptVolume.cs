@@ -7,7 +7,7 @@ namespace PiDev.WorldFlow.Terrain
 {
     // One dense, GPU-layout page per occupied brick. Heightfields use a single XZ slice.
     [Serializable]
-    public class SculptVolume : ISerializationCallbackReceiver
+    public partial class SculptVolume : ISerializationCallbackReceiver
     {
         internal const int Side=8;
         internal const int CellBytes=32;
@@ -26,6 +26,9 @@ namespace PiDev.WorldFlow.Terrain
             public Vector3Int key;
             public byte[] bytes;
             [NonSerialized] public int revision;
+            [NonSerialized] internal GpuStroke stroke;
+            [NonSerialized] internal int downloaded;
+            [NonSerialized] internal int slot;
             public Span<Cell> Cells => MemoryMarshal.Cast<byte,Cell>(bytes.AsSpan());
         }
 
@@ -90,6 +93,30 @@ namespace PiDev.WorldFlow.Terrain
         }
 
         static Vector3 Unpack(uint rgb) => new Vector3(rgb&255,(rgb>>8)&255,(rgb>>16)&255)/255;
+
+        internal Vector3 Tint(Vector3 pos,Vector3 rgb,float alpha)
+        {
+            Prepare();
+            if (flat) pos.y=0;
+            var low=Vector3Int.FloorToInt(pos);
+            var t=pos-(Vector3)low;
+            Vector3 loss=default,add=default,limit=default;
+            for (int i=0;i<(flat?4:8);i++)
+            {
+                var d=new Vector3Int(i&1,i>>2,(i>>1)&1);
+                float w=(d.x==0?1-t.x:t.x)*(d.y==0?1-t.y:t.y)*(d.z==0?1-t.z:t.z);
+                if (w<=0) continue;
+                var p=low+d;
+                var key=Vector3Int.FloorToInt((Vector3)p/Side);
+                if (!lookup.TryGetValue(key,out var page)) continue;
+                var q=p-key*Side;
+                var c=page.Cells[q.x+Side*(q.z+Side*q.y)];
+                loss+=w*Unpack(c.attenuation);
+                add+=w*Unpack(c.tint);
+                limit+=w*Unpack(c.ceilingLoss);
+            }
+            return Vector3.Lerp(rgb,Vector3.Min(Vector3.one-limit,Vector3.Scale(rgb,Vector3.one-loss)+add),alpha);
+        }
         static Vector4 Bytes(uint value) => new Vector4(value&255,(value>>8)&255,(value>>16)&255,value>>24);
         static uint PackBytes(Vector4 v) => (uint)Mathf.RoundToInt(v.x) | (uint)Mathf.RoundToInt(v.y)<<8 |
             (uint)Mathf.RoundToInt(v.z)<<16 | (uint)Mathf.RoundToInt(v.w)<<24;

@@ -1,0 +1,169 @@
+#pragma kernel Dab
+#pragma kernel Gather
+#pragma kernel Grow
+
+#define SIDE 8
+#define CELLS (SIDE*SIDE*SIDE)
+struct Cell
+{
+    float bias, coverage;
+    uint attenuation, tint, ids, weights;
+    float influence;
+    uint ceilingLoss;
+};
+StructuredBuffer<Cell> _Source;
+RWStructuredBuffer<Cell> _Cells;
+StructuredBuffer<int4> _Pages;
+
+[numthreads(SIDE,SIDE,SIDE)]
+void Grow(uint3 g:SV_GroupID,uint i:SV_GroupIndex)
+{
+    uint index=g.x*CELLS+i;
+    _Cells[index]=_Source[index];
+}
+
+[numthreads(SIDE,SIDE,SIDE)]
+void Gather(uint3 g:SV_GroupID,uint i:SV_GroupIndex)
+{
+    int2 pair=_Pages[g.x].xy;
+    _Cells[pair.y*CELLS+i]=_Source[pair.x*CELLS+i];
+}
+
+Texture2D<float4> _Image;
+Texture3D<float4> _Noise;
+SamplerState sampler_linear_clamp;
+float4x4 _ToTip;
+float4 _OriginStep, _Brush, _Color, _Ids, _Weights;
+int _Tip, _Action, _Erase, _Blend, _Mask;
+int3 _Nearest, _Low, _High;
+int _Small;
+float _Threshold;
+
+float maskValue(float3 q)
+{
+    float3 uv=q*.5+.5;
+    if (_Mask==0) return 1;
+    if (_Mask==1) return saturate(_Noise.SampleLevel(sampler_linear_clamp,uv,0).r);
+    float4 c=_Image.SampleLevel(sampler_linear_clamp,uv.xz,0);
+    return saturate(_Mask==2 ? c.r : _Mask==3 ? c.a : dot(c.rgb,float3(.299,.587,.114)));
+}
+float4 bytes4(uint x) { return (x >> uint4(0,8,16,24)) & 255u; }
+uint pack4(float4 v)
+{
+    uint4 b=(uint4)round(clamp(v,0,255));
+    return b.x | (b.y<<8) | (b.z<<16) | (b.w<<24);
+}
+uint rgb(float3 v) { return pack4(float4(saturate(v)*255,0)); }
+
+void paintTint(inout Cell c,float w)
+{
+    float3 loss=bytes4(c.attenuation).xyz/255;
+    float3 add=bytes4(c.tint).xyz/255;
+    float3 ceiling=bytes4(c.ceilingLoss).xyz/255;
+    if (_Erase!=0)
+    {
+        loss*=1-w; add*=1-w; ceiling*=1-w;
+    }
+    else
+    {
+        w*=_Color.a;
+        if (_Blend==1)
+        {
+            float3 factor=lerp(1,_Color.rgb,w);
+            loss=1-(1-loss)*factor;
+            add*=factor;
+            ceiling=1-(1-ceiling)*factor;
+        }
+        else if (_Blend==2)
+        {
+            add+=_Color.rgb*w;
+            ceiling-=_Color.rgb*w;
+        }
+        else
+        {
+            loss=lerp(loss,1,w);
+            add=lerp(add,_Color.rgb,w);
+            ceiling=lerp(ceiling,1-_Color.rgb,w);
+        }
+    }
+    c.attenuation=rgb(loss);
+    c.tint=rgb(add);
+    c.ceilingLoss=rgb(ceiling);
+}
+
+void addMaterial(inout float4 ids,inout float4 mix,float id,float amount)
+{
+    if (amount<=0) return;
+    // Prefer the first occupied match, then the first minimum. Use fixed
+    // components because D3D11 cannot write a dynamically indexed vector.
+    float least=min(min(mix.x,mix.y),min(mix.z,mix.w));
+    if (mix.x>0 && ids.x==id) mix.x+=amount;
+    else if (mix.y>0 && ids.y==id) mix.y+=amount;
+    else if (mix.z>0 && ids.z==id) mix.z+=amount;
+    else if (mix.w>0 && ids.w==id) mix.w+=amount;
+    else if (amount>least)
+    {
+        if (mix.x==least) { ids.x=id; mix.x=amount; }
+        else if (mix.y==least) { ids.y=id; mix.y=amount; }
+        else if (mix.z==least) { ids.z=id; mix.z=amount; }
+        else { ids.w=id; mix.w=amount; }
+    }
+}
+
+void paintMaterial(inout Cell c,float w)
+{
+    if (_Erase!=0)
+    {
+        c.influence*=1-w;
+        if (c.influence==0) { c.ids=0; c.weights=0; }
+        return;
+    }
+    float4 ids=bytes4(c.ids), mix=bytes4(c.weights);
+    float sum=dot(_Weights,float4(1,1,1,1));
+    if (sum<=0) return;
+    mix*=c.influence*(1-w)/max(1,dot(mix,float4(1,1,1,1)));
+    float4 amounts=_Weights*w/sum;
+    addMaterial(ids,mix,_Ids.x,amounts.x);
+    addMaterial(ids,mix,_Ids.y,amounts.y);
+    addMaterial(ids,mix,_Ids.z,amounts.z);
+    addMaterial(ids,mix,_Ids.w,amounts.w);
+    c.influence+=w*(1-c.influence);
+    c.ids=pack4(ids);
+    c.weights=pack4(mix*(255/dot(mix,float4(1,1,1,1))));
+}
+
+[numthreads(SIDE,SIDE,SIDE)]
+void Dab(uint3 g:SV_GroupID,uint3 tid:SV_GroupThreadID,uint i:SV_GroupIndex)
+{
+    int4 page=_Pages[g.x];
+    int3 p=page.xyz*SIDE+(int3)tid.xzy;
+    if (any(p<_Low) || any(p>_High)) return;
+    float3 q=mul(_ToTip,float4(_OriginStep.xyz+p*_OriginStep.w,1)).xyz;
+    if (_Small!=0 && all(p==_Nearest)) q=0;
+    float w=_Brush.x;
+    if (_Tip==0)
+    {
+        if (dot(q,q)>=1) return;
+        float t=saturate((1-length(q))/max(.0001,1-_Brush.y));
+        w*=t*t*(3-2*t)*maskValue(q);
+    }
+    else
+    {
+        if (any(abs(q)>1)) return;
+        if (_Tip==1 && dot(q.xz,q.xz)>1) return;
+        if (_Tip==3 && (_Mask==0 || maskValue(q)<=_Threshold)) return;
+    }
+    if (_Brush.z>0) w*=1-_Brush.z*(.5+.5*sin(q.x*13+sin(7*q.z))*sin(q.y*11+q.z*17));
+    if (!(w>0)) return;
+    uint index=page.w*CELLS+i;
+    Cell c=_Cells[index];
+    if (_Action==2) paintTint(c,w);
+    else if (_Action==3) paintMaterial(c,w);
+    else if (_Erase!=0) { c.bias*=1-w; c.coverage*=1-w; }
+    else
+    {
+        c.bias=lerp(c.bias,clamp(_Brush.w,-1,1),w);
+        c.coverage+=w*(1-c.coverage);
+    }
+    _Cells[index]=c;
+}

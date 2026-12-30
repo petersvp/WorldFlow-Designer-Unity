@@ -14,8 +14,26 @@ namespace PiDev.WorldFlow.Editor
         const float FieldWidth = 48, MinRadius = .001f, MinBrushRadius = .05f;
         static bool lower, eraseShape;
         static float lodTarget=1;
+        static bool paintVolume;
+        static bool SpatialMap(TerrainFieldObject owner)=>owner is not HeightfieldObject &&
+            owner.volumeLodMap && (!owner.planarLodMap || paintVolume);
         static bool lod => channel==Channel.Lod;
         static int capture, group;
+        static TerrainFieldObject strokeOwner;
+        internal static bool Drawing(TerrainFieldObject owner) => capture!=0 && strokeOwner==owner;
+
+        static void EndStrokeBuffers()
+        {
+            RecordGesture();
+            if (previewOwner!=null && strokeOwner==previewOwner && !previewOwner.McPreviewLost)
+            {
+                if (previewOwner.HasMcPreview) TerrainLivePreview.QueueMcPublication(previewOwner);
+                return;
+            }
+            EndGpuStroke();
+            if (strokeOwner!=null) strokeOwner.SetStrokeActive(false);
+            strokeOwner=null;
+        }
         static Vector2 lastDabMouse;
         static readonly List<Vector3> samples=new();
         static readonly List<(float entry,MeshFilter filter)> pickCandidates=new();
@@ -32,6 +50,15 @@ namespace PiDev.WorldFlow.Editor
         static TerrainSculpt()
         {
             AssemblyReloadEvents.beforeAssemblyReload += Release;
+            AssemblyReloadEvents.beforeAssemblyReload += FlushGpuStroke;
+            UnityEditor.SceneManagement.EditorSceneManager.sceneSaving += (scene,_)=>
+            {
+                FlushGpuStroke();
+                TerrainLivePreview.FlushPublications(scene);
+            };
+            EditorApplication.playModeStateChanged += _=>FlushGpuStroke();
+            Undo.undoRedoEvent += CancelGpuStroke;
+            AssemblyReloadEvents.beforeAssemblyReload += TerrainStrokeUndo.ClearHistory;
             EditorApplication.projectChanged += RefreshBrushes;
             Selection.selectionChanged += SelectionChanged;
             EditorApplication.playModeStateChanged += _ => Release();
@@ -52,6 +79,8 @@ namespace PiDev.WorldFlow.Editor
 
         public static void Release()
         {
+            FinishSculptSession();
+            EndStrokeBuffers();
             if (capture != 0 && GUIUtility.hotControl == capture) GUIUtility.hotControl = 0;
             capture = 0;
             lastRadius=0;
@@ -162,17 +191,8 @@ namespace PiDev.WorldFlow.Editor
 
         static void DrawLod(TerrainFieldObject owner)
         {
-            if (owner is not HeightfieldObject)
-            {
-                var settings=VolumeSettings(owner);
-                var mode=(TerrainLodMode)EditorGUILayout.EnumPopup("LOD paint",settings.lodMode);
-                if (mode!=settings.lodMode)
-                {
-                    Undo.RecordObject(owner,"LOD paint mode");
-                    settings.lodMode=mode;
-                    EditorUtility.SetDirty(owner);
-                }
-            }
+            if (owner is not HeightfieldObject && owner.planarLodMap && owner.volumeLodMap)
+                paintVolume=EditorGUILayout.Toggle("Paint volumetric map",paintVolume);
             var range=owner is HeightfieldObject h ? h.heightfieldSettings.lodRange : VolumeSettings(owner).lodRange;
             float step=owner is HeightfieldObject height ? height.heightfieldSettings.meshSampleSpacing : VolumeSettings(owner).voxelSize;
             float oldMin=range.minSpacing>0 ? range.minSpacing : step;
@@ -204,7 +224,12 @@ namespace PiDev.WorldFlow.Editor
                 if (end)
                 {
                     if (GUIUtility.hotControl==capture) GUIUtility.hotControl=0;
-                    Undo.CollapseUndoOperations(group);
+                    if (gpuStroke==null || lod)
+                    {
+                        Undo.FlushUndoRecordObjects();
+                        Undo.CollapseUndoOperations(group);
+                    }
+                    EndStrokeBuffers();
                     capture=0;
                 }
             }
@@ -214,6 +239,7 @@ namespace PiDev.WorldFlow.Editor
         {
             var context = WorldFlowEditor.context;
             if (context == null || context.Object is not TerrainFieldObject owner || owner == null || e.alt) return;
+            if (lod && !owner.CanPaintLod) return;
             float r=radius, power=lod ? 1 : owner is HeightfieldObject ? strength : densityStrength;
             if (!float.IsFinite(r) || r<MinBrushRadius || !float.IsFinite(power)) return;
             var layer = context.Layer;
@@ -224,7 +250,7 @@ namespace PiDev.WorldFlow.Editor
                 e.type != EventType.MouseUp) return;
             if (e.type!=EventType.Repaint && e.button!=0) return;
             var t = owner.transform;
-            bool spatialLod=lod && owner is not HeightfieldObject && VolumeSettings(owner).lodMode==TerrainLodMode.Volume;
+            bool spatialLod=lod && SpatialMap(owner);
             bool volume=!lod && owner is not HeightfieldObject;
             bool planar=volume && stroke!=Stroke.Raycast;
             var shapeTip=volume ? volumeTip : VolumeTip.Spheroid;
@@ -232,6 +258,7 @@ namespace PiDev.WorldFlow.Editor
             bool imageTip=shapeTip==VolumeTip.ExtrudeImage || (!extruding && source==Source.Image);
             bool noiseTip=volume && !extruding && source==Source.NoiseFlow;
             var ray=HandleUtility.GUIPointToWorldRay(e.mousePosition);
+            double inputStart=Time.realtimeSinceStartupAsDouble;
             Vector3 hit,normal;
             Vector3 planeNormal=t.up;
             if (planar && capture==id)
@@ -244,7 +271,8 @@ namespace PiDev.WorldFlow.Editor
             {
                 bool placed=owner is HeightfieldObject
                     ? HandleUtility.PlaceObject(e.mousePosition,out hit,out normal)
-                    : PickVolume(owner,ray,out hit,out normal);
+                    : (volume && !planar && capture==id && owner.PickMcStroke(ray,r,out hit,out normal)) ||
+                        PickVolume(owner,ray,out hit,out normal);
                 if (!placed) normal=t.up;
                 if (planar)
                     planeNormal=stroke switch { Stroke.XZ=>t.up, Stroke.YZ=>t.right, Stroke.XY=>t.forward, _=>normal };
@@ -260,6 +288,7 @@ namespace PiDev.WorldFlow.Editor
                 }
             }
             var p=t.InverseTransformPoint(hit);
+            double picked=Time.realtimeSinceStartupAsDouble;
             bool erase=e.control || (channel==Channel.Shape && eraseShape);
             bool sampleHeight=!volume && channel==Channel.Shape && setHeight && e.shift && !erase;
             float amount=lod ? (e.shift ? -lodTarget : lodTarget) : ((lower ^ e.shift) ? -1 : 1)*Mathf.Abs(power);
@@ -311,7 +340,12 @@ namespace PiDev.WorldFlow.Editor
             if (e.type == EventType.MouseDown)
             {
                 if (GUIUtility.hotControl != 0 || HandleUtility.nearestControl != id) return;
+                if (previewOwner==null || previewOwner!=owner || previewLayer!=layer || owner.McPreviewLost ||
+                    (channel==Channel.Color && !owner.HasMcPreview))
+                    FinishSculptSession();
                 GUIUtility.hotControl = capture = id;
+                strokeOwner=owner;
+                owner.SetStrokeActive(true);
                 if (planar)
                 {
                     strokePlane=new Plane(planeNormal,hit);
@@ -320,7 +354,6 @@ namespace PiDev.WorldFlow.Editor
                 lastDab=Vector3.positiveInfinity;
                 Undo.IncrementCurrentGroup();
                 group = Undo.GetCurrentGroup();
-                Undo.RegisterCompleteObjectUndo(lod ? (Object)owner : layer,"WorldFlow brush");
             }
             if (capture != id || GUIUtility.hotControl != id) return;
             bool release=e.type==EventType.MouseUp;
@@ -337,6 +370,7 @@ namespace PiDev.WorldFlow.Editor
                 int steps=initial ? 1 : Mathf.Max(1,Mathf.FloorToInt(distance/stride));
                 if (spatialLod && steps>1)
                     steps=Mathf.Clamp(Mathf.CeilToInt(Vector2.Distance(lastDabMouse,mouse)*EditorGUIUtility.pixelsPerPoint),1,steps);
+                Undo.RecordObject(owner,"WorldFlow brush");
                 for (int j=1;j<=steps;j++)
                 {
                     Vector3 point=p;
@@ -353,6 +387,9 @@ namespace PiDev.WorldFlow.Editor
                     }
                     PaintMap(layer,owner,point,r,erase ? 0 : amount);
                 }
+                // Finish the LOD map diff before the bake changes generated chunk references.
+                Undo.FlushUndoRecordObjects();
+                TerrainBakeQueue.StartStroke(owner);
                 lastDab=p;
                 lastDabMouse=mouse;
                 return;
@@ -402,7 +439,8 @@ namespace PiDev.WorldFlow.Editor
                 step=grid.voxelSize;
                 offset=grid.chunkingOffset;
             }
-            var mask=Mask(activeBrush);
+            bool gpu=volume && BeginGpuStroke(data,layer,owner,step,offset,activeBrush);
+            var mask=gpu ? null : Mask(activeBrush);
             int count=first ? 1 : Mathf.Max(1,Mathf.FloorToInt(travel/interval));
             bool raycast=volume && !planar;
             // A depth discontinuity can be kilometers long but only a pixel wide.
@@ -410,6 +448,7 @@ namespace PiDev.WorldFlow.Editor
                 count=Mathf.Clamp(Mathf.CeilToInt(Vector2.Distance(lastDabMouse,mouse)*EditorGUIUtility.pixelsPerPoint),1,count);
             int resolved=0;
             Bounds dirty=default;
+            if (!gpu) Undo.RecordObject(layer,"WorldFlow brush");
             for (int i=1;i<=count;i++)
             {
                 float fraction=(float)i/count;
@@ -420,7 +459,8 @@ namespace PiDev.WorldFlow.Editor
                     if (raycast)
                     {
                         var intermediate=HandleUtility.GUIPointToWorldRay(Vector2.Lerp(lastDabMouse,mouse,fraction));
-                        if (!PickVolume(owner,intermediate,out var point,out var face)) continue;
+                        if (!owner.PickMcStroke(intermediate,r,out var point,out var face) &&
+                            !PickVolume(owner,intermediate,out point,out face)) continue;
                         center=t.InverseTransformPoint(point);
                         if (snap) orientation=Quaternion.FromToRotation(Vector3.up,t.InverseTransformDirection(face))*twist;
                     }
@@ -431,7 +471,16 @@ namespace PiDev.WorldFlow.Editor
                 dab.layerToTip=tipToLayer.inverse;
                 if (!volume) dab.layerToTip.SetRow(1,Vector4.zero);
                 dab.bounds=TipBounds(tipToLayer,shapeTip);
-                if (!data.Resolve(dab,!volume,step,offset,mask)) continue;
+                if (gpu && !gpuStroke.Dab(dab,activeBrush.texture,gpuNoise,activeBrush.alpha,
+                    activeBrush.texture!=null && activeBrush.texture.format==TextureFormat.R16))
+                {
+                    // Finish the bounded GPU working set before handling oversized edits.
+                    FlushGpuStroke();
+                    gpu=false;
+                    mask=Mask(activeBrush);
+                    Undo.RecordObject(layer,"WorldFlow brush");
+                }
+                if (!gpu && !data.Resolve(dab,!volume,step,offset,mask)) continue;
                 var box=TipBounds(tipToOwner,shapeTip);
                 if (resolved++==0) dirty=box;
                 else dirty.Encapsulate(box);
@@ -444,14 +493,22 @@ namespace PiDev.WorldFlow.Editor
                 ChunkDebug.Log(owner,$"Brush {action} • {resolved}/{count} dabs resolved at {p}");
             }
             if (resolved==0) return;
-            EditorUtility.SetDirty(layer);
+            BakeTrace.Log($"Brush {dab.action} gpu={gpu} dabs={resolved} pick={(picked-inputStart)*1000:F2}ms prepare+resolve={(Time.realtimeSinceStartupAsDouble-picked)*1000:F2}ms");
             dirty.Expand(2*step);
-            TerrainBakeQueue.RequestStroke(layer,owner,dirty);
+            if (gpu)
+            {
+                if (!gpuStroke.HasDirtyPages) return;
+                SubmitGpuStroke(dirty,dab.action==BrushAction.Color,raycast ? ray : (Ray?)null);
+                scene.Repaint();
+                return;
+            }
+            EditorUtility.SetDirty(layer);
+            if (dab.action==BrushAction.Color) TerrainBakeQueue.PaintColors(layer,owner,dirty,group);
+            else TerrainBakeQueue.RequestStroke(layer,owner,dirty);
             scene.Repaint();
         }
 
-        // Generated chunks have MeshFilters without colliders. Test both sides so
-        // cave walls and overhangs remain pickable from inside the volume.
+        // Pick both sides of cave walls. Retain the triangle path for collider-free chunks.
         static bool PickVolume(TerrainFieldObject owner,Ray ray,out Vector3 hit,out Vector3 normal)
         {
             const float parallelTolerance=1e-6f;
@@ -462,7 +519,24 @@ namespace PiDev.WorldFlow.Editor
             {
                 if (entry>nearest) break;
                 var mesh=filter.sharedMesh;
-                if (mesh==null || !mesh.isReadable) continue;
+                if (mesh==null) continue;
+                if (filter.TryGetComponent<MeshCollider>(out var collider) && collider.enabled &&
+                    !collider.convex && collider.sharedMesh==mesh)
+                {
+                    bool backfaces=Physics.queriesHitBackfaces;
+                    try
+                    {
+                        Physics.queriesHitBackfaces=true;
+                        if (collider.Raycast(ray,out var contact,nearest))
+                        {
+                            nearest=contact.distance;
+                            normal=Vector3.Dot(ray.direction,contact.normal)>0 ? -contact.normal : contact.normal;
+                        }
+                    }
+                    finally { Physics.queriesHitBackfaces=backfaces; }
+                    continue;
+                }
+                if (!mesh.isReadable) continue;
                 var inverse=filter.transform.worldToLocalMatrix;
                 var origin=inverse.MultiplyPoint3x4(ray.origin);
                 // Keep the world ray parameter even under nonuniform scaling.
@@ -516,12 +590,12 @@ namespace PiDev.WorldFlow.Editor
         static void PaintMap(CanvasLayer layer,TerrainFieldObject owner,Vector3 p,float r,float amount)
         {
             var volume=owner is HeightfieldObject ? null : VolumeSettings(owner);
-            bool spatial=volume!=null && volume.lodMode==TerrainLodMode.Volume;
+            bool spatial=SpatialMap(owner);
             float step=volume!=null ? volume.voxelSize : ((HeightfieldObject)owner).heightfieldSettings.meshSampleSpacing;
-            float pitch=step*TerrainLodPaint.SampleStride;
+            float pitch=owner.LodMapPitch;
             var imageBrush=brush;
             imageBrush.graph=null;
-            if (opacity<=0 || !owner.lodPaint.Dab(p,r,pitch,spatial,amount,hardness,Mask(imageBrush),opacity)) return;
+            if (opacity<=0 || !owner.lodPaint.Dab(p-owner.LodMapOrigin,r,pitch,spatial,amount,hardness,Mask(imageBrush),opacity)) return;
             EditorUtility.SetDirty(owner);
             float reach=r+pitch;
             if (volume is DensityFieldSettings d && d.meshingMode==DensityFieldObject.MeshingMode.OctreeMarchingCubesTransvoxel)
@@ -539,7 +613,7 @@ namespace PiDev.WorldFlow.Editor
             }
             var changed=new Bounds(p,extent*2);
             TerrainBakeQueue.TrackLodStroke(owner,changed,group);
-            TerrainBakeQueue.RequestStroke(layer,owner,changed);
+            TerrainBakeQueue.RequestStroke(layer,owner,changed,start:false);
         }
 
         static void Rasterize(Vector3 a,Vector3 b,Vector3 c,Vector3 center,float radius)

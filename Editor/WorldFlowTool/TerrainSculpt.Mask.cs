@@ -19,9 +19,13 @@ namespace PiDev.WorldFlow.Editor
         static float maskScale;
         static Vector3[] extrusionLines;
         static float previewThreshold;
+        static int previewGeneration;
+        static bool previewPending;
 
         static void ClearMask()
         {
+            ++previewGeneration;
+            previewPending=false;
             maskImage=null;
             maskGraph=null;
             maskSamples=null;
@@ -106,7 +110,13 @@ namespace PiDev.WorldFlow.Editor
                 return;
             }
             if (brush.texture==null) return;
-            Mask(new TerrainBrush { texture=brush.texture,alpha=brush.alpha });
+            if (maskSamples==null || maskVolume || maskImage!=brush.texture ||
+                maskVersion!=brush.texture.updateCount || maskAlpha!=brush.alpha)
+            {
+                if (!previewPending) RequestExtrusionPreview(brush.texture,brush.alpha);
+                Handles.DrawWireCube(Vector3.zero,Vector3.one*2);
+                return;
+            }
             if (extrusionLines==null || previewThreshold!=brushThreshold)
             {
                 previewThreshold=brushThreshold;
@@ -146,6 +156,54 @@ namespace PiDev.WorldFlow.Editor
             }
             if (extrusionLines.Length!=0) Handles.DrawLines(extrusionLines);
             static void Side(Vector3 v) => Handles.DrawLine(v-Vector3.up,v+Vector3.up);
+        }
+
+        // The contour is only a preview. Never stall the scene view waiting for its pixels.
+        static void RequestExtrusionPreview(Texture2D image,bool alpha)
+        {
+            int generation=previewGeneration;
+            uint version=image.updateCount;
+            bool red=image.format==TextureFormat.R16;
+            var rt=RenderTexture.GetTemporary(ImageResolution,ImageResolution,0,RenderTextureFormat.ARGBFloat,RenderTextureReadWrite.Linear);
+            var active=RenderTexture.active;
+            try
+            {
+                Graphics.Blit(image,rt);
+                previewPending=true;
+                AsyncGPUReadback.Request(rt,0,request=>
+                {
+                    try
+                    {
+                        if (generation!=previewGeneration) return;
+                        previewPending=false;
+                        if (request.hasError || image==null) return;
+                        var pixels=request.GetData<Color>();
+                        var values=new float[pixels.Length];
+                        for (int i=0;i<values.Length;i++)
+                        {
+                            var c=pixels[i];
+                            values[i]=Mathf.Clamp01(red ? c.r : alpha ? c.a : c.grayscale);
+                        }
+                        maskSamples=values;
+                        maskSide=ImageResolution;
+                        maskVolume=false;
+                        maskGraph=null;
+                        maskImage=image;
+                        maskVersion=version;
+                        maskAlpha=alpha;
+                        extrusionLines=null;
+                        SceneView.RepaintAll();
+                    }
+                    finally { RenderTexture.ReleaseTemporary(rt); }
+                });
+            }
+            catch
+            {
+                previewPending=false;
+                RenderTexture.ReleaseTemporary(rt);
+                throw;
+            }
+            finally { RenderTexture.active=active; }
         }
 
         static float SampleMask(Vector3 q)

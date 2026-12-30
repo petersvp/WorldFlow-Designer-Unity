@@ -1,0 +1,381 @@
+#pragma kernel Seed
+#pragma kernel Resolve
+#pragma kernel Advance
+#pragma kernel Publish
+
+// Each chunk owns one append-only work queue. Dispatch boundaries publish
+// complete child records before the next frontier is allowed to read them.
+#define WIDTH 64
+#define CURSOR 0
+#define LIMIT 1
+#define TAIL 2
+#define CORNERS 3
+#define TRIANGLES 4
+#define PHASE 5
+#define OVERFLOW 6
+#define OPERATIONS 7
+#define COUNTERS 8
+#define SOLID -1
+#define EMPTY -2
+#define CELL_PASS 0
+#define FACE_PASS 1
+#define VISIBILITY_PASS 2
+#define DONE 3
+
+struct Hull { uint first,count,solid,pad; float4 low,high; };
+struct Surface { float4 plane,u,v,tangent,color; uint material,source,face,pad; };
+struct Corner { float3 p; int face; };
+// Cells: hull and next plane to consider. A branch references consecutive
+// negative/positive children. A zero plane forwards a budget continuation.
+// Visibility tasks: hull holds the chunk clip cursor, test the tree node.
+struct Job { uint first,count; int hull; uint test; int plane; uint child; };
+struct Triangle { float3 a; int face; float3 b; uint slot; float3 c; uint pad; };
+StructuredBuffer<Hull> _Hulls;
+StructuredBuffer<Surface> _Surfaces;
+RWStructuredBuffer<Job> _Jobs;
+RWStructuredBuffer<Corner> _Corners;
+RWStructuredBuffer<uint> _Progress;
+RWStructuredBuffer<Triangle> _Triangles;
+StructuredBuffer<uint> _Offsets;
+RWByteAddressBuffer _Vertices;
+uint _HullCount,_JobCapacity,_CornerCapacity,_TriangleCapacity,_Batch,_Steps,_PublishCount,_PublishFirst;
+float _Half,_Epsilon;
+
+Job Task(uint first,uint count,int hull,uint test,int plane)
+{
+    Job j;
+    j.first=first; j.count=count; j.hull=hull; j.test=test; j.plane=plane; j.child=0;
+    return j;
+}
+void Put(uint at,float3 p,int face)
+{
+    Corner c;
+    c.p=p; c.face=face;
+    _Corners[at]=c;
+}
+float4 Equation(int face)
+{
+    float4 p=_Surfaces[abs(face)].plane;
+    return face<0 ? -p : p;
+}
+float Distance(float3 p,float4 plane)
+{
+    float d=dot(p,plane.xyz)-plane.w;
+    return abs(d)<=_Epsilon ? 0 : d;
+}
+float3 Crossing(float3 a,float3 b,float da,float db)
+{
+    // Use the same endpoint order on both sides of every shared edge.
+    return da<0 ? lerp(a,b,da/(da-db)) : lerp(b,a,db/(db-da));
+}
+bool Allocate(uint jobs,uint corners,out uint first,out uint start)
+{
+    InterlockedAdd(_Progress[TAIL],jobs,first);
+    InterlockedAdd(_Progress[CORNERS],corners,start);
+    uint flags=(first+jobs>_JobCapacity?1u:0u)|(start+corners>_CornerCapacity?2u:0u);
+    if (flags!=0) InterlockedOr(_Progress[OVERFLOW],flags);
+    return flags==0;
+}
+
+[numthreads(1,1,1)]
+void Seed(uint dispatchID:SV_DispatchThreadID)
+{
+    // A guard band makes the neighboring solid visible at chunk seams.
+    float extent=_Half+8*_Epsilon;
+    for (uint i=0;i<6;i++)
+    {
+        float3 n=_Surfaces[i].plane.xyz;
+        float3 u=n.yzx,v=cross(n,u);
+        // Distinct artificial face IDs keep each loop separate.
+        Put(4*i,(n-u-v)*extent,i);
+        Put(4*i+1,(n+u-v)*extent,i);
+        Put(4*i+2,(n+u+v)*extent,i);
+        Put(4*i+3,(n-u+v)*extent,i);
+    }
+    _Jobs[0]=Task(0,24,(int)_HullCount-1,0,0);
+    _Progress[LIMIT]=1;
+    _Progress[TAIL]=1;
+    _Progress[CORNERS]=24;
+}
+
+void CapPoint(uint start,inout uint count,float3 p)
+{
+    [loop] for (uint i=0;i<count;i++)
+    {
+        float3 d=_Corners[start+i].p-p;
+        if (dot(d,d)<=_Epsilon*_Epsilon) return;
+    }
+    Put(start+count++,p,0);
+}
+
+float Angle(float3 p,float3 center,float3 u,float3 v)
+{
+    return atan2(dot(p-center,v),dot(p-center,u));
+}
+
+void DivideCell(uint address,Job cell,int planeID,float4 plane)
+{
+    uint child,base;
+    // At most one crossing per directed edge. Reserve two clipped loops
+    // and one shared cap workspace, then reuse the workspace for the caps.
+    if (!Allocate(2,cell.count*6,child,base)) return;
+    uint back=base,front=base+3*cell.count,cap=base+5*cell.count;
+    uint nb=0,nf=0,nc=0;
+    uint end=cell.first+cell.count;
+    [loop] for (uint i=cell.first;i<end;)
+    {
+        int face=_Corners[i].face;
+        uint stop=i+1;
+        [loop] while (stop<end)
+        {
+            if (_Corners[stop].face!=face) break;
+            stop++;
+        }
+        uint b0=nb,f0=nf;
+        float3 a=_Corners[stop-1].p;
+        float da=Distance(a,plane);
+        [loop] for (;i<stop;i++)
+        {
+            float3 b=_Corners[i].p;
+            float db=Distance(b,plane);
+            if (da*db<0)
+            {
+                float3 p=Crossing(a,b,da,db);
+                Put(back+nb++,p,face);
+                Put(front+nf++,p,face);
+                CapPoint(cap,nc,p);
+            }
+            if (db==0) CapPoint(cap,nc,b);
+            if (db<=0) Put(back+nb++,b,face);
+            if (db>=0) Put(front+nf++,b,face);
+            a=b; da=db;
+        }
+        if (nb-b0<3) nb=b0;
+        if (nf-f0<3) nf=f0;
+    }
+    if (nc<3)
+    {
+        InterlockedOr(_Progress[OVERFLOW],8u);
+        return;
+    }
+    float3 center=0;
+    [loop] for (uint k=0;k<nc;k++) center+=_Corners[cap+k].p;
+    center/=nc;
+    float3 u=normalize(cross(abs(plane.y)<.9?float3(0,1,0):float3(1,0,0),plane.xyz));
+    float3 v=cross(plane.xyz,u);
+    [loop] for (uint k=0;k<nc;k++)
+    {
+        float3 p=_Corners[cap+k].p;
+        float angle=Angle(p,center,u,v);
+        uint j=k;
+        [loop] while (j>0)
+        {
+            float3 prev=_Corners[back+nb+j-1].p;
+            if (Angle(prev,center,u,v)<=angle) break;
+            Put(back+nb+j,prev,planeID);
+            j--;
+        }
+        Put(back+nb+j,p,planeID);
+    }
+    [loop] for (uint k=0;k<nc;k++) Put(front+nf+k,_Corners[back+nb+nc-1-k].p,-planeID);
+    _Jobs[child]=Task(back,nb+nc,cell.hull,cell.test+1,0);
+    _Jobs[child+1]=Task(front,nf+nc,cell.hull-1,0,0);
+    cell.plane=planeID; cell.child=child;
+    _Jobs[address]=cell;
+}
+
+void ResolveCell(uint address,Job cell)
+{
+    float3 low=_Corners[cell.first].p,high=low;
+    [loop] for (uint i=1;i<cell.count;i++)
+    {
+        float3 p=_Corners[cell.first+i].p;
+        low=min(low,p); high=max(high,p);
+    }
+    // A point takes the operation of the last hull containing it. Once a
+    // half-space rejects a cell it can skip the rest of that hull.
+    [loop] for (uint step=0;step<_Steps;step++)
+    {
+        if (cell.hull<0) { cell.plane=EMPTY; _Jobs[address]=cell; return; }
+        Hull h=_Hulls[cell.hull];
+        if (any(low>h.high.xyz) || any(high<h.low.xyz))
+        { cell.hull--; cell.test=0; continue; }
+        if (cell.test==h.count)
+        { cell.plane=h.solid!=0?SOLID:EMPTY; _Jobs[address]=cell; return; }
+        int id=h.first+cell.test;
+        float4 plane=_Surfaces[id].plane;
+        bool inside=false,outside=false;
+        [loop] for (uint k=0;k<cell.count;k++)
+        {
+            float d=Distance(_Corners[cell.first+k].p,plane);
+            inside=inside || d<0; outside=outside || d>0;
+            if (inside && outside) break;
+        }
+        if (!outside) { cell.test++; continue; }
+        if (!inside) { cell.hull--; cell.test=0; continue; }
+        DivideCell(address,cell,id,plane);
+        return;
+    }
+    uint child,unused;
+    if (!Allocate(1,0,child,unused)) return;
+    _Jobs[child]=cell;
+    cell.child=child;
+    _Jobs[address]=cell;
+}
+
+void QueueFaces(Job cell)
+{
+    if (cell.plane!=SOLID) return;
+    uint end=cell.first+cell.count;
+    [loop] for (uint i=cell.first;i<end;)
+    {
+        int face=_Corners[i].face;
+        uint start=i++;
+        [loop] while (i<end)
+        {
+            if (_Corners[i].face!=face) break;
+            i++;
+        }
+        if (abs(face)<6) continue;
+        uint index,unused;
+        if (!Allocate(1,0,index,unused)) return;
+        _Jobs[index]=Task(start,i-start,-6,0,face);
+    }
+}
+
+void Emit(Job face)
+{
+    float3 a=_Corners[face.first].p;
+    uint material=_Surfaces[abs(face.plane)].material;
+    [loop] for (uint i=2;i<face.count;i++)
+    {
+        float3 b=_Corners[face.first+i-1].p,c=_Corners[face.first+i].p;
+        float3 n=cross(b-a,c-a);
+        if (dot(n,n)<=_Epsilon*_Epsilon*_Epsilon*_Epsilon) continue;
+        uint index;
+        InterlockedAdd(_Progress[TRIANGLES],1,index);
+        if (index>=_TriangleCapacity) { InterlockedOr(_Progress[OVERFLOW],4u); return; }
+        Triangle t;
+        t.a=a; t.b=b; t.c=c; t.face=face.plane; t.pad=0;
+        uint slot;
+        InterlockedAdd(_Progress[COUNTERS+material],1,slot);
+        t.slot=slot;
+        _Triangles[index]=t;
+    }
+}
+
+// Traverse the outward side of each solid face through the completed
+// partition tree. Only the fragments bordering empty leaves survive.
+void Visibility(Job face)
+{
+    float3 outward=Equation(face.plane).xyz;
+    [loop] for (uint step=0;step<_Steps;step++)
+    {
+        bool clipping=face.hull<0;
+        uint id=face.hull+6,child=0;
+        if (!clipping)
+        {
+            Job node=_Jobs[face.test];
+            if (node.plane==SOLID) return;
+            if (node.plane==EMPTY) { Emit(face); return; }
+            if (node.plane==0) { face.test=node.child; continue; }
+            id=node.plane;
+            child=node.child;
+        }
+        float4 plane=_Surfaces[id].plane;
+        bool inside=false,outside=false;
+        [loop] for (uint i=0;i<face.count;i++)
+        {
+            float d=Distance(_Corners[face.first+i].p,plane);
+            inside=inside || d<0; outside=outside || d>0;
+        }
+        if (clipping)
+        {
+            // Half-open box: the next chunk owns a coplanar high face.
+            if (!inside && (outside || (id&1u)!=0)) return;
+            face.hull++;
+        }
+        if (!(inside && outside))
+        {
+            if (!clipping) face.test=child+((outside || (!inside && dot(outward,plane.xyz)>0))?1u:0u);
+            continue;
+        }
+        uint index,base;
+        uint stride=face.count+1;
+        if (!Allocate(clipping?1:2,clipping?stride:stride*2,index,base)) return;
+        float3 a=_Corners[face.first+face.count-1].p;
+        float da=Distance(a,plane);
+        uint nb=0,nf=0;
+        [loop] for (uint i=0;i<face.count;i++)
+        {
+            float3 b=_Corners[face.first+i].p;
+            float db=Distance(b,plane);
+            if (da*db<0)
+            {
+                float3 p=Crossing(a,b,da,db);
+                Put(base+nb++,p,face.plane);
+                if (!clipping) Put(base+stride+nf++,p,face.plane);
+            }
+            if (db<=0) Put(base+nb++,b,face.plane);
+            if (!clipping && db>=0) Put(base+stride+nf++,b,face.plane);
+            a=b; da=db;
+        }
+        _Jobs[index]=Task(base,nb,face.hull,child,face.plane);
+        if (!clipping) _Jobs[index+1]=Task(base+stride,nf,0,child+1,face.plane);
+        return;
+    }
+    uint index,unused;
+    if (Allocate(1,0,index,unused)) _Jobs[index]=face;
+}
+
+[numthreads(WIDTH,1,1)]
+void Resolve(uint lane:SV_DispatchThreadID)
+{
+    uint phase=_Progress[PHASE],address=_Progress[CURSOR]+lane;
+    if (phase==DONE || lane>=_Batch || address>=_Progress[LIMIT] || _Progress[OVERFLOW]!=0) return;
+    Job job=_Jobs[address];
+    if (phase==CELL_PASS) ResolveCell(address,job);
+    else if (phase==FACE_PASS) QueueFaces(job);
+    else if (job.count>=3) Visibility(job);
+}
+
+[numthreads(1,1,1)]
+void Advance(uint lane:SV_DispatchThreadID)
+{
+    uint phase=_Progress[PHASE];
+    if (phase==DONE || _Progress[OVERFLOW]!=0) return;
+    uint start=_Progress[CURSOR],end=_Progress[LIMIT],tail=_Progress[TAIL];
+    uint cursor=min(start+_Batch,end);
+    _Progress[OPERATIONS]+=cursor-start;
+    if (cursor==end)
+    {
+        if (phase==CELL_PASS && tail==end) { phase=FACE_PASS; cursor=0; }
+        else if (phase==FACE_PASS) phase=VISIBILITY_PASS;
+        end=tail;
+        if (cursor==end) phase=DONE;
+    }
+    _Progress[CURSOR]=cursor;
+    _Progress[LIMIT]=end;
+    _Progress[PHASE]=phase;
+}
+
+[numthreads(WIDTH,1,1)]
+void Publish(uint lane:SV_DispatchThreadID)
+{
+    uint i=lane+_PublishFirst;
+    if (i>=_PublishCount) return;
+    Triangle t=_Triangles[i];
+    Surface s=_Surfaces[abs(t.face)];
+    float signFace=t.face<0?-1:1;
+    uint first=3*(_Offsets[s.material]+t.slot);
+    [unroll] for (uint k=0;k<3;k++)
+    {
+        float3 p=k==0?t.a:k==1?t.b:t.c;
+        uint address=(first+k)*64;
+        _Vertices.Store3(address,asuint(p));
+        _Vertices.Store3(address+12,asuint(signFace*s.plane.xyz));
+        _Vertices.Store4(address+24,asuint(float4(s.tangent.xyz,s.tangent.w*signFace)));
+        _Vertices.Store4(address+40,asuint(s.color));
+        _Vertices.Store2(address+56,asuint(float2(dot(s.u,float4(p,1)),dot(s.v,float4(p,1)))));
+    }
+}

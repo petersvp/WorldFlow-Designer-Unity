@@ -1,0 +1,6 @@
+{
+    "name": "PiDev.WorldFlow.VectorText.Editor",
+    "references": ["PiDev.WorldFlow", "WaterTrans.GlyphLoader"],
+    "includePlatforms": ["Editor"],
+    "autoReferenced": false
+}

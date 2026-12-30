@@ -20,7 +20,7 @@ namespace PiDev.WorldFlow.Terrain
         bool CubicCuts => materialCuts == TerrainBoundaryMode.Cubic || colorCuts == TerrainBoundaryMode.Cubic;
         bool BoundaryPass => materialCuts != TerrainBoundaryMode.None || colorCuts != TerrainBoundaryMode.None;
         bool clipVolume;
-        const int BlockStride = 12 * sizeof(int);
+        const int BlockStride = 13 * sizeof(int);
         const int MaxCaseIndices = 36;
         const int Triangle = 3;
         readonly List<VolumeFieldLayer> densityLayers = new();
@@ -45,6 +45,16 @@ namespace PiDev.WorldFlow.Terrain
         {
             disposed = true;
             field?.Dispose();
+            mcOutput?.Dispose();
+            mcVoxels?.Dispose();
+            mcCubes?.Dispose();
+            mcTable?.Dispose();
+#if UNITY_EDITOR
+            strokePick?.Dispose();
+            layerCounts?.Dispose();
+            layerRemap?.Dispose();
+#endif
+            foreach (var buffer in mcHashes) buffer?.Dispose();
             columnValues?.Dispose();
             probeOrigins?.Dispose();
             probes?.Dispose();
@@ -59,6 +69,7 @@ namespace PiDev.WorldFlow.Terrain
             pagePool?.Dispose();
             paint?.Dispose();
             contourNodes?.Dispose();
+            hermiteEdges?.Dispose();
         }
 
         void SetTriple(string name, Vector3Int v)
@@ -67,11 +78,42 @@ namespace PiDev.WorldFlow.Terrain
             shader.SetInts(name, triple);
         }
 
+        void BindDensitySettings(TerrainFieldObject owner,bool deferTint)
+        {
+            shader.SetInt("_DeferPaintTint",deferTint ? 1 : 0);
+            shader.SetInt("_PackedField",0);
+            shader.SetInt("_MaterialBoundaryMode",(int)materialCuts);
+            shader.SetInt("_ColorBoundaryMode",(int)colorCuts);
+            SetTriple("_Grid",grid);
+            shader.SetInt("_ChunkSide",n);
+            shader.SetFloat("_Voxel",voxel);
+            shader.SetFloat("_Band",owner.VolumeSettings.densityBand);
+            shader.SetVector("_Origin",origin);
+            shader.SetInt("_ClipVolume",clipVolume ? 1 : 0);
+            shader.SetVector("_VolumeMin",bounds.min);
+            shader.SetVector("_VolumeMax",bounds.max);
+            shader.SetVector("_MinPosition",fieldMin);
+            var mode=owner.commonSettings.materialMode;
+            shader.SetInt("_FixedWeights",mode==MeshingMaterialMode.FixedChannelSplatting ||
+                mode==MeshingMaterialMode.SingleMaterial ? 1 : 0);
+        }
+
+        void BindDensityWords()
+        {
+            shader.SetInt("_EdgeTags",tagged && baking ? 1 : 0);
+            shader.SetInt("_FieldWords",fieldWords);
+            shader.SetInt("_AttributeWords",Dual ? fieldWords-PositionWords : fieldWords);
+        }
+
         // A shared base lattice gives adjacent jobs identical samples and gradients.
         // Filters compact selected chunks. Resident draws keep stable virtual ranges.
         void GenerateDensity(TerrainFieldObject owner, Vector3 localOrigin, List<Bounds> dirty)
         {
+            using var generateTrace=new BakeTrace($"{owner.name} origin={localOrigin} dirty={dirty?.Count ?? 0}");
             scheduled=completed=0;
+            densityRebuilt=0;
+            strictEmptyMask=false;
+            mcExcluded.Clear();
             densityOutput = true;
             batchOwner = null;
             DensityBatchCount = NonemptyChunks = 0;
@@ -86,12 +128,15 @@ namespace PiDev.WorldFlow.Terrain
             indexCount = vertexCount = densityRebuilt = 0;
             if (!mask.Resolve(owner))
             {
-                if (dispatchTimes != null) Debug.LogWarning("Strict inclusive clipping has no valid volume. No terrain generated.",owner);
+                strictEmptyMask=true;
+                if (dispatchTimes != null) BakeTrace.Warning("Strict inclusive clipping has no valid volume. No terrain generated.",owner);
                 fieldValid = false;
                 densityChunks.Clear();
                 densityChunkCount = 0;
+                generateTrace.Result("invalid clipping");
                 return;
             }
+            var requestedRegions=dirty;
             if (!deferred && !bounds.Equals(settings.terrainBounds)) dirty = null;
             if (!deferred && (materialCuts != settings.materialBoundaries || colorCuts != settings.colorBoundaries)) dirty = null;
             materialCuts = settings.materialBoundaries;
@@ -101,43 +146,41 @@ namespace PiDev.WorldFlow.Terrain
             {
                 if (ChunkDebug.Enabled) ChunkDebug.Log(owner,"Volume request • 0 chunks in range");
                 streamDensity=deferred;
-                if (dispatchTimes != null) Debug.LogWarning($"All chunks in {bounds} are outside Mesh Generation Radius around {origin}.",owner);
+                if (dispatchTimes != null) BakeTrace.Warning($"All chunks in {bounds} are outside Mesh Generation Radius around {origin}.",owner);
                 fieldValid = false;
+                generateTrace.Result("outside radius");
                 return;
             }
             if (cellJobs > int.MaxValue / MaxCaseIndices)
                 throw new ArgumentException("Reduce the density chunk window to fit 32-bit triangle offsets.");
             // LOD uses the requested origin. Clip and store in terrain-local space.
             origin = Vector3.zero;
+            if (LegacyMcTest && ownsBakeShader) ReleaseBakeShader();
             if (shader == null) shader = Resources.Load<ComputeShader>("wfTerrain/Density");
             if (shader == null) throw new InvalidOperationException("Missing wfTerrain/Density.");
-            OwnBakeShader();
-            shader.SetInt("_MaterialBoundaryMode",(int)materialCuts);
-            shader.SetInt("_ColorBoundaryMode",(int)colorCuts);
-            if ((contour == null || BoundaryPass) && cases == null)
+            if (!LegacyMcTest)
+            {
+                OwnBakeShader();
+                BindDensitySettings(owner,chunkBake && owner.DirectPaint);
+            }
+            if (!LegacyMcTest && (contour == null || BoundaryPass) && cases == null)
             {
                 var table = TransvoxelTables.Get();
                 Reserve(ref cases,table.Length,sizeof(uint));
                 cases.SetData(table);
             }
-            SetTriple("_Grid",grid);
-            shader.SetInt("_ChunkSide",n);
-            shader.SetFloat("_Voxel",voxel);
-            shader.SetFloat("_Band",settings.densityBand);
-            shader.SetVector("_Origin",origin);
-            shader.SetInt("_ClipVolume",clipVolume ? 1 : 0);
-            shader.SetVector("_VolumeMin",bounds.min);
-            shader.SetVector("_VolumeMax",bounds.max);
-            shader.SetVector("_MinPosition",fieldMin);
-            shader.SetInt("_FixedWeights",common.materialMode == MeshingMaterialMode.FixedChannelSplatting ||
-                common.materialMode == MeshingMaterialMode.SingleMaterial ? 1 : 0);
 
             bool partialUpdate = fieldValid && dirty != null && dirty.Count > 0 && !mask.Changed &&
                 previousSize == grid && previousMin.Equals(fieldMin) && previousSpacing == voxel &&
                 previousMatrix.Equals(owner.transform.localToWorldMatrix) && previousBand == settings.densityBand &&
                 materialMode == common.materialMode && materialCount == common.materials.Count;
             fieldValid = false;
-            if (chunkBake || !baking || streamDensity)
+            if (LegacyMcTest)
+            {
+                FullChunkBake=requestedRegions==null;
+                CollectTouchedSamples(requestedRegions);
+            }
+            else if (chunkBake || !baking || streamDensity)
             {
                 if (!baking && previousCapacity != settings.residentTriangleCapacity) partialUpdate = false;
                 partialUpdate = PlanChunkBake(owner, deferred || partialUpdate ? dirty : null);
@@ -155,6 +198,7 @@ namespace PiDev.WorldFlow.Terrain
                 {
                     if (ChunkDebug.Enabled) ChunkDebug.Log(owner,"Volume request • 0 affected chunks");
                     fieldValid = true;
+                    generateTrace.Result("no affected chunks");
                     return;
                 }
             }
@@ -204,21 +248,20 @@ namespace PiDev.WorldFlow.Terrain
                 if (layer is HermiteLayerBase h && h.blendMode == DualContouringObject.LayerBlendMode.MergeConstraints)
                     words = PaletteWords;
             }
+            if (LegacyMcTest) tagged=false;
             if (Dual) words += PositionWords;
             if (fieldWords != words)
             {
                 fieldWords = words;
                 partialUpdate = false;
-                if (!deferred && !FullChunkBake)
+                if (!LegacyMcTest && !deferred && !FullChunkBake)
                 {
                     bakeJobs.Clear();
                     nodeRegions.Clear();
                     PlanChunkBake(owner,null);
                 }
             }
-            shader.SetInt("_EdgeTags",tagged && baking ? 1 : 0);
-            shader.SetInt("_FieldWords",fieldWords);
-            shader.SetInt("_AttributeWords",Dual ? fieldWords-PositionWords : fieldWords);
+            if (!LegacyMcTest) BindDensityWords();
             hasBiomes = false;
             densityRebuilt = streamDensity ? 0 : jobs.Count;
             if (streamDensity)
@@ -239,9 +282,16 @@ namespace PiDev.WorldFlow.Terrain
             if (streamDensity)
             {
                 batchOwner = owner;
+                if (LegacyMcTest)
+                {
+                    PlanMcTest();
+                    generateTrace.Result($"Legacy McTest requested={scheduled} full={FullChunkBake}");
+                    return;
+                }
                 if (deferred) densityRebuilt=densityChunkCount;
                 scheduled = densityRebuilt;
                 if (!baking) Finish(RunDensityBatches(null,null));
+                generateTrace.Result($"streaming scheduled={scheduled} deferred={deferred}");
                 return;
             }
             if (ChunkDebug.Enabled) ChunkDebug.Keys(owner,"Volume requested",DensityKeys(jobs),this);
@@ -261,10 +311,12 @@ namespace PiDev.WorldFlow.Terrain
             Finish(ExtractWindow(owner));
             if (dispatchTimes != null && vertexCount == 0) ExplainEmptyField(owner);
             fieldValid = true;
+            generateTrace.Result($"cached vertices={vertexCount} indices={indexCount}");
         }
 
         IEnumerable<int> ExtractWindow(TerrainFieldObject owner)
         {
+            using var windowTrace=new BakeTrace($"{owner.name} samples={samples} cells={cellJobs} dual={Dual} contour={contour!=null}");
             if (ChunkDebug.Enabled)
             {
                 var active=streamDensity ? batchJobs : chunkBake || !baking ? bakeJobs : densityChunks;
@@ -280,6 +332,7 @@ namespace PiDev.WorldFlow.Terrain
                 if (Dual) BuildDual((DensityFieldObject)owner);
             }
             foreach (var wait in ExtractDensity()) yield return wait;
+            windowTrace.Result($"vertices={vertexCount} retry={retrySmallerBatch}");
         }
 
         void ExplainEmptyField(TerrainFieldObject owner)
@@ -287,7 +340,7 @@ namespace PiDev.WorldFlow.Terrain
             string message = $"Empty terrain in local bounds {bounds} with {densityLayers.Count} active layers. ";
             if (densityLayers.Count == 0)
             {
-                Debug.LogWarning(message + "Add an enabled child layer of the matching terrain type with Alpha above zero.",owner);
+                BakeTrace.Warning(message + "Add an enabled child layer of the matching terrain type with Alpha above zero.",owner);
                 return;
             }
             const uint solid = 1, air = 2, zero = 4, invalid = 8, crossing = 16;
@@ -311,7 +364,7 @@ namespace PiDev.WorldFlow.Terrain
                 (result & solid) == 0 ? "No positive density. Check layer coverage, blend mode and elevation." :
                 (result & (air|zero)) == 0 ? "All samples are solid. Volume noise needs values at or below zero as well as positive values." :
                 "Solid and air samples occur in separate regions. No sampled cell crosses zero.";
-            Debug.LogWarning(message + reason,owner);
+            BakeTrace.Warning(message + reason,owner);
         }
 
         static TerrainTagChannel TagChannel(VolumeFieldLayer layer) => layer switch
@@ -516,7 +569,7 @@ namespace PiDev.WorldFlow.Terrain
         {
             // Dual leaves can refine inside a chunk. Upload one limit per
             // painted lattice block, keeping the chunk-only path for empty maps.
-            int side=lodPaint.Empty ? n : Math.Min(n,TerrainLodPaint.SampleStride<<baseLod);
+            int side=!HasLodMaps ? n : Math.Min(n,TerrainLodPaint.SampleStride<<baseLod);
             var low=storageMin/side;
             var size=(storageMin+storageSize-Vector3Int.one)/side-low+Vector3Int.one;
             int count=Volume(size);
@@ -530,10 +583,10 @@ namespace PiDev.WorldFlow.Terrain
                 var cell=(low+new Vector3Int(x,y,z))*side;
                 var key=cell/n;
                 int level=deferred ? WindowLevel(key) : lods[ChunkIndex(key)];
-                if (level>=0 && !lodPaint.Empty)
+                if (level>=0 && HasLodMaps)
                 {
                     var box=new Bounds(fieldMin+(Vector3)cell*voxel+span*.5f,span);
-                    level=TerrainLodRange.Bias(level,lodPaint.Sample(box,lodPitch,spatialLod),maxLevel);
+                    level=TerrainLodRange.Bias(level,LodBias(box),maxLevel);
                 }
                 batchLevels[i++]=level;
             }
@@ -561,6 +614,8 @@ namespace PiDev.WorldFlow.Terrain
                 RunNodes(fit,step);
             }
             int place = ResolveKernel("DualPoints");
+            bool resample=owner.densityFieldSettings.highQualityDensity;
+            shader.SetInt("_InterpolateDual",resample ? 0 : 1);
             shader.SetInt("_MaxSide",side);
             shader.SetBuffer(place,"_Features",features);
             shader.SetBuffer(place,"_Values",field);
@@ -580,13 +635,15 @@ namespace PiDev.WorldFlow.Terrain
                 SetTriple("_RegionMin",low);
                 SetTriple("_RegionSize",high-low);
                 Run(place,Volume(high-low));
-                EvaluateDensity(owner,dualField,low,high-low);
+                if (resample) EvaluateDensity(owner,dualField,low,high-low);
             }
         }
 
         bool retrySmallerBatch;
+        bool batchAppend;
         IEnumerable<int> ExtractDensity()
         {
+            using var extraction=new BakeTrace($"cells={cellJobs} samples={samples} streaming={streamDensity}");
             var active = streamDensity ? batchJobs : bakeJobs;
             bool perBlock = baking && (chunkBake || streamDensity);
             int slots = perBlock ? active.Count : Slots ? materialCount : 1;
@@ -608,9 +665,38 @@ namespace PiDev.WorldFlow.Terrain
             shader.SetInt("_ChunkBake",perBlock ? 1 : 0);
             shader.SetInt("_Commands",slots);
             shader.SetInt("_Slots",perBlock ? 1 : slots);
+            batchAppend=false;
+            shader.SetInt("_BatchAppend",0);
+            // Untagged bakes can carry the block index in position.w until welding.
+            if (deferred && baking && perBlock && slots>1 && !tagged && !ExactCuts && FitsAppendStream &&
+                (long)AppendCapacity*(VertexStride+sizeof(uint))<=TerrainGpuBudget-(long)samples*sampleBytes &&
+                (long)AppendCapacity*VertexStride<=SystemInfo.maxGraphicsBufferSize)
+            {
+                if (countsReadback==null || countsReadback.Length<elements) countsReadback=new uint[elements];
+                Array.Clear(countsReadback,0,elements);
+                for (int i=1;i<elements;i+=CommandWords) countsReadback[i]=1;
+                drawArgs.SetData(countsReadback,0,0,elements);
+                status.SetData(countsReadback,0,0,1);
+                programCapacity=AppendCapacity;
+                Reserve(ref vertices,programCapacity,VertexStride);
+                Reserve(ref indices,programCapacity,sizeof(uint));
+                shader.SetInt("_Capacity",programCapacity);
+                shader.SetInt("_BatchAppend",1);
+                EmitGeometry();
+                shader.SetInt("_BatchAppend",0);
+                foreach (var wait in ReadCommands(countsReadback,elements)) yield return wait;
+                if (countsReadback[3]<=programCapacity)
+                {
+                    batchAppend=true;
+                    vertexCount=indexCount=(int)countsReadback[3];
+                    extraction.Result($"append vertices={vertexCount}");
+                    yield break;
+                }
+                if (ChunkDebug.Enabled) ChunkDebug.Log(batchOwner,"Append overflow • reusing field for counted extraction");
+            }
             // A single output starts at zero. Append directly after the field or
             // tree passes, retrying with exact counts only on capacity overflow.
-            if (deferred && baking && perBlock && slots==1 && !ExactCuts &&
+            if (deferred && baking && perBlock && slots==1 && !ExactCuts && FitsAppendStream &&
                 (long)AppendCapacity*(VertexStride+sizeof(uint))<=TerrainGpuBudget-(long)samples*sampleBytes &&
                 (long)AppendCapacity*VertexStride<=SystemInfo.maxGraphicsBufferSize)
             {
@@ -622,6 +708,7 @@ namespace PiDev.WorldFlow.Terrain
                 if (countsReadback[0]<=programCapacity)
                 {
                     vertexCount=indexCount=(int)countsReadback[0];
+                    extraction.Result($"append vertices={vertexCount}");
                     yield break;
                 }
             }
@@ -665,18 +752,22 @@ namespace PiDev.WorldFlow.Terrain
                         throw new InvalidOperationException($"Invalid density GPU command {i} with {verticesInCommand} vertices. Check compute buffer and dispatch errors.");
                     capacity += (int)verticesInCommand;
                 }
-                if (capacity == 0) yield break;
+                if (capacity==0) { extraction.Result("empty"); yield break; }
                 long outputBudget=TerrainGpuBudget-(long)samples*sampleBytes;
+                long streamLimit=LimitMarchingStream ? Math.Min(SystemInfo.maxGraphicsBufferSize,ChunkMeshWorker.PendingBytes)
+                    : SystemInfo.maxGraphicsBufferSize;
                 if (streamDensity && active.Count>1 &&
                     ((long)capacity*(VertexStride+sizeof(uint))>outputBudget ||
-                     (long)capacity*VertexStride>SystemInfo.maxGraphicsBufferSize))
+                     (long)capacity*VertexStride>streamLimit))
                 {
                     retrySmallerBatch=true;
+                    extraction.Result($"retry capacity={capacity} outputBudget={outputBudget} streamLimit={streamLimit}");
                     yield break;
                 }
             }
             else capacity = checked(pages*PageVertices);
             if (capacity < Triangle) throw new ArgumentException("Resident triangle capacity must be positive.");
+            BakeTrace.Log($"ExtractDensity capacity={capacity} vertexBytes={(long)capacity*VertexStride}");
             Reserve(ref vertices,capacity,VertexStride);
             Reserve(ref indices,baking ? capacity : virtualPages,sizeof(uint));
             vertexCount = indexCount = capacity;
@@ -706,6 +797,7 @@ namespace PiDev.WorldFlow.Terrain
                 AsyncGPUReadback.Request(status,OverflowResult);
             }
 
+            extraction.Result($"vertices={vertexCount} indices={indexCount}");
             int ExtractionKernel(string name, bool boundaries)
             {
                 int kernel = ResolveKernel(boundaries ? name+"Boundaries" : name);
@@ -737,7 +829,7 @@ namespace PiDev.WorldFlow.Terrain
             if (disposed || request.hasError) return;
             bool overflow = request.GetData<uint>()[1] != 0;
             if (overflow && !overflowReported)
-                Debug.LogError("Density page pool exhausted. Increase Resident Triangle Capacity and request a full rebuild.");
+                BakeTrace.Error("Density page pool exhausted. Increase Resident Triangle Capacity and request a full rebuild.");
             overflowReported = overflow;
         }
     }

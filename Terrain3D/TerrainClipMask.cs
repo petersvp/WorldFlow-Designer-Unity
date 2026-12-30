@@ -32,10 +32,39 @@ namespace PiDev.WorldFlow.Terrain
         public int Count { get; private set; }
         public bool Inclusive { get; private set; }
         public Hull this[int index] => cache[index];
+        BrushClip defaultClip;
+
+        public enum Coverage { Skip, Keep, Boundary }
+
+        public Coverage Classify(Bounds box)
+        {
+            if (Count==0) return Coverage.Keep;
+            bool crosses=false;
+            for (int i=0;i<Count;i++)
+            {
+                var hull=cache[i];
+                if (!hull.bounds.Intersects(box)) continue;
+                var delta=box.center-hull.bounds.center;
+                var e=box.extents;
+                bool inside=true,outside=false;
+                foreach (var p in hull.planes)
+                {
+                    float d=Vector3.Dot(delta,(Vector3)p)-p.w;
+                    float r=Mathf.Abs(p.x)*e.x+Mathf.Abs(p.y)*e.y+Mathf.Abs(p.z)*e.z;
+                    if (d>r+RelativeTolerance) { outside=true; break; }
+                    if (d+r>0) inside=false;
+                }
+                if (inside && !outside) return Inclusive ? Coverage.Keep : Coverage.Skip;
+                crosses|=!outside;
+            }
+            if (crosses) return Coverage.Boundary;
+            return Inclusive ? Coverage.Skip : Coverage.Keep;
+        }
 
         public bool Resolve(TerrainFieldObject owner)
         {
             var settings = owner.clippingSettings;
+            defaultClip=settings.precision==ClippingPrecision.Fast ? BrushClip.CullInside : BrushClip.Exact;
             bool inclusive = settings.defaultClippingMode == ClippingMode.Inclusive;
             Changed = Inclusive != inclusive;
             Inclusive = inclusive;
@@ -135,8 +164,9 @@ namespace PiDev.WorldFlow.Terrain
             }
         }
 
-        void Add(BasicPointsVolume volume, Matrix4x4 toTerrain,BrushClip mode=BrushClip.Exact)
+        void Add(BasicPointsVolume volume, Matrix4x4 toTerrain,BrushClip mode=BrushClip.None)
         {
+            if (mode==BrushClip.None) mode=defaultClip;
             if (volume?.hulls == null) return;
             foreach (var source in volume.hulls)
             {
@@ -259,6 +289,24 @@ namespace PiDev.WorldFlow.Terrain
             }
             if (!material.HasProperty("_WfClipMask"))
                 throw new NotSupportedException("The resident material must support WorldFlow hull clipping.");
+            Upload();
+            material.EnableKeyword("WF_CLIPPING");
+            block.SetBuffer("_WfHulls", buffer);
+            block.SetInteger("_WfHullCount", Count);
+            block.SetInteger("_WfInclusive", Inclusive ? 1 : 0);
+        }
+
+        public void Bind(ComputeShader shader,int kernel,bool boundary)
+        {
+            if (Count!=0) Upload();
+            else if (buffer==null) buffer=new ComputeBuffer(1,VectorStride);
+            shader.SetBuffer(kernel,"_WfHulls",buffer);
+            shader.SetInt("_WfHullCount",boundary ? Count : 0);
+            shader.SetInt("_WfInclusive",Inclusive ? 1 : 0);
+        }
+
+        void Upload()
+        {
             if (dirty || buffer == null)
             {
                 packed.Clear();
@@ -267,7 +315,9 @@ namespace PiDev.WorldFlow.Terrain
                     Hull hull = cache[i];
                     Vector3 center = hull.bounds.center;
                     packed.Add(new Vector4(center.x, center.y, center.z, hull.planes.Count));
-                    packed.Add(hull.bounds.extents);
+                    Vector4 extent=hull.bounds.extents;
+                    extent.w=(int)hull.mode;
+                    packed.Add(extent);
                     packed.AddRange(hull.planes);
                 }
                 if (buffer == null || buffer.count < packed.Count)
@@ -279,10 +329,6 @@ namespace PiDev.WorldFlow.Terrain
                 buffer.SetData(packed);
                 dirty = false;
             }
-            material.EnableKeyword("WF_CLIPPING");
-            block.SetBuffer("_WfHulls", buffer);
-            block.SetInteger("_WfHullCount", Count);
-            block.SetInteger("_WfInclusive", Inclusive ? 1 : 0);
         }
 
         public void Dispose() => buffer?.Dispose();

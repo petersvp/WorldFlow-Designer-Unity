@@ -13,19 +13,21 @@ namespace PiDev.WorldFlow.Editor
     [InitializeOnLoad]
     static class TerrainBakeQueue
     {
-        const double EditDelay = 0.12;
         const double FrameBudget = 0.005;
         class Request
         {
             public TerrainFieldObject owner;
             public Camera camera;
             public bool explicitBake, stroke;
-            public double due;
+            public int applied, idleTicks, totalIdleTicks, activeTicks;
             public ChunkDebug.DispatchLog dispatchLog;
         }
         static readonly List<Request> pending = new();
         static readonly Dictionary<CanvasLayer,Bounds> footprints = new();
+        static readonly Dictionary<CanvasLayer,Matrix4x4> layerTransforms=new();
+        static readonly List<CanvasLayer> selectedLayers=new();
         static readonly Dictionary<int,(TerrainFieldObject owner,Bounds region)> lodStrokes=new();
+        static readonly Dictionary<int,(TerrainFieldObject owner,Bounds region)> colorStrokes=new();
         static Request current;
         static IEnumerator<int> steps;
         static int progress = -1;
@@ -39,6 +41,7 @@ namespace PiDev.WorldFlow.Editor
             ObjectChangeEvents.changesPublished += AssetsChanged;
             Undo.undoRedoEvent += OnUndoRedo;
             Selection.selectionChanged += TrackSelected;
+            SceneView.duringSceneGui+=TrackLayerMotion;
             AssemblyReloadEvents.beforeAssemblyReload += Clear;
             EditorApplication.playModeStateChanged += _ => Clear();
             EditorApplication.delayCall += TrackSelected;
@@ -54,22 +57,30 @@ namespace PiDev.WorldFlow.Editor
 
         static void Enqueue(TerrainFieldObject owner,Camera camera,bool explicitBake)
         {
+            using var logScope=new BakeTrace($"owner={owner} explicit={explicitBake} pending={pending.Count}");
+            logScope.Result("invalid or playing");
             if (owner == null || !owner.isActiveAndEnabled || !owner.isEnabled || EditorUtility.IsPersistent(owner)) return;
             if (Application.IsPlaying(owner.gameObject)) return;
             var entry = pending.Find(x=>x.owner == owner);
             if (ChunkDebug.Enabled) ChunkDebug.Log(owner,entry==null ? "Queued editor bake" : "Merged into pending editor bake");
+            bool merged=entry!=null;
             if (entry == null) { entry = new Request {owner=owner}; pending.Add(entry); }
             entry.explicitBake |= explicitBake;
             if (camera != null) entry.camera = camera;
-            entry.due = EditorApplication.timeSinceStartup + (entry.explicitBake || entry.stroke ? 0 : EditDelay);
-            pending.Remove(entry);
-            pending.Insert(0,entry);
+            if (explicitBake || entry.stroke)
+            {
+                pending.Remove(entry);
+                pending.Insert(0,entry);
+            }
             EditorApplication.update -= Tick;
             EditorApplication.update += Tick;
+            logScope.Result($"merged={merged} pending={pending.Count}");
         }
 
         static void Stop(bool finished=false)
         {
+            if (current!=null)
+                BakeTrace.Log($"Stop owner={current.owner} finished={finished} applied={current.applied} activeTicks={current.activeTicks} idleTicks={current.totalIdleTicks} pending={pending.Count}");
             steps?.Dispose();
             if (ChunkDebug.Enabled && current!=null && current.owner!=null)
             {
@@ -91,6 +102,7 @@ namespace PiDev.WorldFlow.Editor
 
         static void Cancel(TerrainFieldObject owner)
         {
+            if (owner!=null) owner.ClearMcStroke();
             pending.RemoveAll(x=>x.owner == owner);
             if (current != null && current.owner == owner) Stop();
             if (!owner.isActiveAndEnabled)
@@ -119,7 +131,7 @@ namespace PiDev.WorldFlow.Editor
                 if (pair.Key != null && pair.Key.isActiveAndEnabled && pair.Key.isEnabled && pair.Value.MoveNext()) return;
                 if (pair.Key != null) EditorUtility.SetDirty(pair.Key);
             }
-            catch (Exception ex) { Debug.LogException(ex,pair.Key); }
+            catch (Exception ex) { BakeTrace.Error($"{ex.GetType().Name}: {ex.Message}",pair.Key); }
             pair.Value.Dispose();
             tiles.Remove(pair.Key);
             SceneView.RepaintAll();
@@ -132,7 +144,10 @@ namespace PiDev.WorldFlow.Editor
             tiles.Clear();
             pending.Clear();
             footprints.Clear();
+            layerTransforms.Clear();
+            selectedLayers.Clear();
             lodStrokes.Clear();
+            colorStrokes.Clear();
             EditorApplication.update -= Tick;
         }
 
@@ -153,49 +168,74 @@ namespace PiDev.WorldFlow.Editor
                 if (current != null) pending.RemoveAll(x=>x.owner == current.owner);
                 Stop();
             }
+            AdvanceTerrain();
+        }
+
+        static void AdvanceTerrain()
+        {
+            using var logs=BakeTrace.BatchLogs();
             double now = EditorApplication.timeSinceStartup;
             try
             {
                 if (steps == null)
                 {
                     if (pending.Count == 0) { if (tiles.Count==0) EditorApplication.update -= Tick; return; }
-                    int i = pending.FindIndex(x=>x.due <= now);
-                    if (i < 0) return;
-                    current = pending[i];
-                    pending.RemoveAt(i);
+                    current = pending[0];
+                    pending.RemoveAt(0);
                     var owner = current.owner;
                     if (owner == null || !owner.isActiveAndEnabled || !owner.isEnabled) { Stop(); return; }
                     var camera = current.camera != null ? current.camera : ActiveCamera();
+                    if (!current.explicitBake && !current.stroke && owner.PreviewPendingLayers(camera))
+                    {
+                        TerrainLivePreview.TrackStroke(owner);
+                        TerrainLivePreview.QueueMcPublication(owner);
+                        current=null;
+                        SceneView.RepaintAll();
+                        return;
+                    }
+                    BakeTrace.Memory($"Starting {owner.name} explicit={current.explicitBake}");
                     if (ChunkDebug.Enabled) ChunkDebug.Log(owner,$"Editor bake started • {pending.Count} other requests pending");
                     if (ChunkDebug.Enabled) current.dispatchLog=new ChunkDebug.DispatchLog();
                     steps = owner.BakeSteps(camera,localized:!current.explicitBake,trace:current.explicitBake,
                         deferred:true,dispatchLog:current.dispatchLog).GetEnumerator();
-                    progress = Progress.Start("WorldFlow • "+owner.name,"Preparing terrain");
-                    Progress.RegisterCancelCallback(progress,()=>{ cancel=true; return true; });
+                    if (!current.stroke)
+                    {
+                        progress = Progress.Start("WorldFlow • "+owner.name,"Preparing terrain");
+                        Progress.RegisterCancelCallback(progress,()=>{ cancel=true; return true; });
+                    }
                 }
-                bool applied=false;
+                bool finished=false,waiting=false;
+                int processed=0;
                 do
                 {
-                    if (!steps.MoveNext())
-                    {
-                        Stop(true);
-                        SceneView.RepaintAll();
-                        return;
-                    }
-                    if (steps.Current == 0) break;
-                    applied=true;
+                    if (!steps.MoveNext()) { finished=true; break; }
+                    if (steps.Current == 0) { waiting=true; break; }
+                    processed+=steps.Current;
                 } while (EditorApplication.timeSinceStartup-now < FrameBudget);
-                if (applied)
+                int applied=current.owner.AppliedChunkCount-current.applied;
+                if (applied>0)
                 {
-                    Progress.Report(progress,current.owner.BakeProgress,"Applying terrain chunks");
-                    SceneView.RepaintAll();
+                    current.applied+=applied;
+                    ++current.activeTicks;
+                    string reason=finished ? "finished" : waiting ? "waiting" : "budget";
+                    double ms=(EditorApplication.timeSinceStartup-now)*1000;
+                    BakeTrace.Log($"Tick applied={applied} processed={processed} total={current.applied} idleSinceLast={current.idleTicks} elapsed={ms:F2}ms stop={reason}");
+                    current.idleTicks=0;
                 }
+                else
+                {
+                    ++current.idleTicks;
+                    ++current.totalIdleTicks;
+                }
+                if (finished) Stop(true);
+                else if (processed>0 && progress>=0) Progress.Report(progress,current.owner.BakeProgress,"Applying terrain chunks");
+                if (finished || applied>0) SceneView.RepaintAll();
             }
             catch (OperationCanceledException) when (current!=null && current.owner!=null)
             {
                 Cancel(current.owner);
             }
-            catch (Exception ex) { Debug.LogException(ex,current?.owner); Stop(); }
+            catch (Exception ex) { BakeTrace.Error($"{ex.GetType().Name}: {ex.Message}",current?.owner); Stop(); }
         }
 
         static Bounds Combined(Bounds a,Bounds b)
@@ -237,24 +277,94 @@ namespace PiDev.WorldFlow.Editor
             return true;
         }
 
-        public static void RequestStroke(CanvasLayer layer,TerrainFieldObject owner,Bounds region)
+        public static void PaintColors(CanvasLayer layer,TerrainFieldObject owner,Bounds region,int group)
+        {
+            double started=EditorApplication.timeSinceStartup;
+            bool direct=owner.UpdatePaintColors(region);
+            BakeTrace.Log($"PaintColors direct={direct} elapsed={(EditorApplication.timeSinceStartup-started)*1000:F2}ms");
+            if (!direct) { RequestStroke(layer,owner,region); return; }
+            TrackColorStroke(layer,owner,region,group);
+        }
+
+        public static void TrackColorStroke(CanvasLayer layer,TerrainFieldObject owner,Bounds region,int group)
+        {
+            if (Footprint(layer,owner,out var box)) footprints[layer]=box;
+            if (colorStrokes.TryGetValue(group,out var previous) && previous.owner==owner)
+                region.Encapsulate(previous.region);
+            colorStrokes[group]=(owner,region);
+        }
+
+        public static void RequestStroke(CanvasLayer layer,TerrainFieldObject owner,Bounds region,bool start=true)
         {
             if (Footprint(layer,owner,out var box)) footprints[layer]=box;
             owner.RequestMeshing(region);
-            // Merge with queued work, but never debounce a continuous brush drag.
+            // A brush request promotes existing work without duplicating it.
             var entry=pending.Find(x=>x.owner==owner);
             if (entry==null) return;
             entry.stroke=true;
-            entry.due=EditorApplication.timeSinceStartup;
+            pending.Remove(entry);
+            pending.Insert(0,entry);
+            if (start) StartStroke(owner);
+        }
+
+        public static void StartStroke(TerrainFieldObject owner)
+        {
+            if (current!=null || steps!=null || pending.Count==0 || pending[0].owner!=owner ||
+                EditorApplication.isCompiling || EditorApplication.isPlayingOrWillChangePlaymode) return;
+            // Submit the first work in the input event. Tick resumes after the first yield.
+            AdvanceTerrain();
         }
 
         static void TrackSelected()
         {
+            selectedLayers.Clear();
+            layerTransforms.Clear();
+            foreach (var transform in Selection.transforms)
+            {
+                var terrain=transform.GetComponentInParent<DensityFieldObject>();
+                if (terrain==null || transform==terrain.transform ||
+                    terrain.densityFieldSettings.meshingMode!=DensityFieldObject.MeshingMode.LegacyMcTest) continue;
+                foreach (var layer in transform.GetComponentsInChildren<CanvasLayer>(true))
+                {
+                    if (!Footprint(layer,terrain,out var area)) continue;
+                    selectedLayers.Add(layer);
+                    footprints[layer]=area;
+                    layerTransforms[layer]=terrain.transform.worldToLocalMatrix*layer.transform.localToWorldMatrix;
+                }
+            }
             if (Selection.activeGameObject == null) return;
             var owner = Selection.activeGameObject.GetComponentInParent<TerrainFieldObject>();
             if (owner == null) return;
             foreach (var layer in owner.GetComponentsInChildren<CanvasLayer>(true))
                 if (Footprint(layer,owner,out var box)) footprints[layer]=box;
+        }
+
+        // A transform tool can group its Undo notifications until mouse-up.
+        // Observe its actual transform without consuming or owning the gesture.
+        static void TrackLayerMotion(SceneView scene)
+        {
+            if (Event.current.type!=EventType.Repaint || GUIUtility.hotControl==0 ||
+                EditorApplication.isPlayingOrWillChangePlaymode) return;
+            foreach (var layer in selectedLayers)
+            {
+                if (layer==null || !layer.isActiveAndEnabled || !layer.isEnabled) continue;
+                var owner=layer.GetComponentInParent<DensityFieldObject>();
+                if (owner!=null) LayerChanged(layer,owner,true);
+            }
+        }
+
+        static void LayerChanged(CanvasLayer layer,TerrainFieldObject owner,bool transformOnly)
+        {
+            if (layerTransforms.TryGetValue(layer,out var previous))
+            {
+                var matrix=owner.transform.worldToLocalMatrix*layer.transform.localToWorldMatrix;
+                if (transformOnly && matrix==previous) return;
+                layerTransforms[layer]=matrix;
+            }
+            if (!Footprint(layer,owner,out var box)) { owner.RequestMeshing(); return; }
+            if (footprints.TryGetValue(layer,out var old) && old!=box) owner.RequestMeshing(old);
+            owner.RequestMeshing(box);
+            footprints[layer]=box;
         }
 
         static void AssetsChanged(ref ObjectChangeEventStream stream)
@@ -311,6 +421,21 @@ namespace PiDev.WorldFlow.Editor
 
         static void OnUndoRedo(in UndoRedoInfo info)
         {
+            if (info.undoName==SculptVolume.StrokeUndoName)
+            {
+                TerrainSculpt.UndoGpuStroke();
+                return;
+            }
+            if (colorStrokes.TryGetValue(info.undoGroup,out var color) && color.owner!=null)
+            {
+                EditorApplication.delayCall+=()=>
+                {
+                    if (color.owner!=null && !color.owner.UpdatePaintColors(color.region))
+                        color.owner.RequestMeshing(color.region);
+                    SceneView.RepaintAll();
+                };
+                return;
+            }
             if (lodStrokes.TryGetValue(info.undoGroup,out var stroke) && stroke.owner!=null)
             {
                 EditorApplication.delayCall+=()=>
@@ -327,11 +452,7 @@ namespace PiDev.WorldFlow.Editor
             if (Selection.activeGameObject == null) return;
             var owner = Selection.activeGameObject.GetComponentInParent<TerrainFieldObject>();
             var layer=Selection.activeGameObject.GetComponentInParent<CanvasLayer>();
-            if (owner!=null && layer!=null && Footprint(layer,owner,out var box))
-            {
-                if (footprints.TryGetValue(layer,out var old) && old!=box) owner.RequestMeshing(old);
-                owner.RequestMeshing(box);
-            }
+            if (owner!=null && layer!=null) LayerChanged(layer,owner,false);
             var tileOwner=Selection.activeGameObject.GetComponentInParent<TileVoxObject>();
             if (tileOwner!=null) QueueTiles(tileOwner);
             TrackSelected();
@@ -357,16 +478,21 @@ namespace PiDev.WorldFlow.Editor
                 var owner = c.GetComponentInParent<TerrainFieldObject>(true);
                 if (owner == null || (Application.IsPlaying(owner.gameObject) && !owner.commonSettings.terrainIsRuntimeDynamic)) continue;
                 var layer = c.GetComponent<CanvasLayer>();
+                // LOD strokes already request their affected bounds directly.
+                if (c is TerrainFieldObject && edit.currentValue.propertyPath.StartsWith("lodPaint.")) continue;
                 if (c is HeightfieldPaintLayer || c is PaintDensityFieldLayer || c is PaintHermiteLayer)
                 {
                     if (edit.currentValue.propertyPath.StartsWith("paint.") || edit.currentValue.propertyPath.StartsWith("edits")) continue;
                 }
-                if (layer != null && Footprint(layer,owner,out var box))
+                if (owner is DensityFieldObject density &&
+                    density.densityFieldSettings.meshingMode==DensityFieldObject.MeshingMode.LegacyMcTest &&
+                    (c is Volume || c.GetComponent<Volume>()!=null ||
+                     (c==owner && edit.currentValue.propertyPath.StartsWith("clippingSettings."))))
                 {
-                    if (footprints.TryGetValue(layer,out var old) && old!=box) owner.RequestMeshing(old);
-                    owner.RequestMeshing(box);
-                    footprints[layer] = box;
+                    // A first or last inclusive hull can change visibility outside its bounds.
+                    owner.RequestMeshing(density.densityFieldSettings.terrainBounds);
                 }
+                else if (layer!=null) LayerChanged(layer,owner,c is Transform);
                 else if (c is TerrainFieldObject || layer != null || c is Volume || c.GetComponent<Volume>()!=null || c == owner.transform)
                     owner.RequestMeshing();
             }

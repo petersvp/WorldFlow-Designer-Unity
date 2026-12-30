@@ -247,7 +247,14 @@ namespace PiDev.WorldFlow.Editor
                 GUILayout.FlexibleSpace();
                 bar.EndLayout();
             }
-            if (lod) DrawLod(owner);
+            if (lod)
+            {
+                using var data=new SerializedObject(owner);
+                EditorGUILayout.PropertyField(data.FindProperty("lodMode"));
+                data.ApplyModifiedProperties();
+                if (!owner.CanPaintLod) return;
+                DrawLod(owner);
+            }
             else if (channel==Channel.Shape)
             {
                 if (!eraseShape)

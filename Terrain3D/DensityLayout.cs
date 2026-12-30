@@ -16,6 +16,7 @@ namespace PiDev.WorldFlow.Terrain
             public Vector3Int size;
             public int faces;
             public int first, count, side, output;
+            public int sampleFirst;
         }
 
         readonly List<DensityChunk> densityChunks = new();
@@ -34,6 +35,7 @@ namespace PiDev.WorldFlow.Terrain
         int densityChunkCount;
         DualContouringSettings contour;
         bool Dual => contour == null && densityMode == DensityMode.DualMarchingCubes;
+        bool LegacyMcTest => contour==null && densityMode==DensityMode.LegacyMcTest;
         bool Transitions => contour == null && densityMode == DensityMode.OctreeMarchingCubesTransvoxel;
 
         int ChunkIndex(Vector3Int p) => p.x + counts.x * (p.y + counts.y * p.z);
@@ -41,6 +43,7 @@ namespace PiDev.WorldFlow.Terrain
 
         void PlanDensity(TerrainFieldObject owner)
         {
+            using var planTrace=new BakeTrace($"{owner.name} deferred={deferred}");
             var s = owner.VolumeSettings;
             contour = s as DualContouringSettings;
             var common = owner.commonSettings;
@@ -51,8 +54,11 @@ namespace PiDev.WorldFlow.Terrain
             bool octree = Transitions || Dual || (contour != null &&
                 contour.meshingMode == DualContouringObject.MeshingMode.AdaptiveDualContouring);
             lodPaint=owner.lodPaint;
-            spatialLod=s.lodMode==TerrainLodMode.Volume;
-            lodPitch=voxel*TerrainLodPaint.SampleStride;
+            manualLod=owner.lodMode==TerrainLodMode.Manual;
+            planarLod=owner.CanPaintLod && owner.planarLodMap;
+            spatialLod=owner.CanPaintLod && owner.volumeLodMap;
+            lodPitch=owner.LodMapPitch;
+            lodMapOrigin=owner.LodMapOrigin;
             baseLod=0;
             if (octree) voxel=s.lodRange.Finest(voxel,out baseLod);
             float requested = s.chunkSize / voxel;
@@ -69,7 +75,7 @@ namespace PiDev.WorldFlow.Terrain
                 throw new ArgumentException("Volume terrain requires positive domain dimensions.");
             // Cull before allocating chunk metadata. Keep one touching chunk on
             // exact boundaries to match the inclusive sphere test below.
-            if (RadiusWindow(common.meshGenerationRadius,out var clippedFirst,out var clippedLast))
+            if (!LegacyMcTest && RadiusWindow(common.meshGenerationRadius,out var clippedFirst,out var clippedLast))
             {
                 var last = Vector3Int.Min(first+counts,clippedLast);
                 first = Vector3Int.Max(first,clippedFirst);
@@ -78,6 +84,7 @@ namespace PiDev.WorldFlow.Terrain
                 {
                     densityChunks.Clear();
                     densityChunkCount=cellJobs=0;
+                    planTrace.Result("outside radius");
                     return;
                 }
             }
@@ -95,10 +102,24 @@ namespace PiDev.WorldFlow.Terrain
             grid = new Vector3Int(checked(n * counts.x), checked(n * counts.y), checked(n * counts.z));
             firstVoxel = first * n;
             fieldMin = s.chunkingOffset + (Vector3)firstVoxel * voxel;
+            if (LegacyMcTest)
+            {
+                if (!baking) throw new InvalidOperationException("Legacy McTest requires baked mesh output.");
+                Subdivision=1;
+                bounds=s.terrainBounds;
+                clipVolume=fieldMin!=bounds.min || fieldMin+(Vector3)grid*voxel!=bounds.max;
+                streamDensity=true;
+                cellJobs=maxLevel=0;
+                densityChunks.Clear();
+                densityChunkCount=EstimatedCount(counts);
+                planTrace.Result($"Legacy McTest chunks={counts} cellsPerSide={n}");
+                return;
+            }
             ConfigureDensityStorage();
             Subdivision=1;
-            const int MaxOutputSide=64;
-            while (chunkBake && streamDensity && n/Subdivision>MaxOutputSide && n%(Subdivision*2)==0 &&
+            // Internal tiles are independent of scene output. Split the latter only
+            // when the working set of a whole output exceeds the field budget.
+            while (chunkBake && streamDensity && !FitsStorage(Vector3Int.one*(n/Subdivision)) && n%(Subdivision*2)==0 &&
                 n/(Subdivision*2)%tileSide==0) Subdivision*=2;
             bounds = s.terrainBounds;
             clipVolume = !fieldMin.Equals(bounds.min) || !(fieldMin + (Vector3)grid * voxel).Equals(bounds.max);
@@ -125,6 +146,7 @@ namespace PiDev.WorldFlow.Terrain
                 ClearWindowLevels();
                 cellJobs=0;
                 densityChunkCount=EstimatedCount(counts);
+                planTrace.Result($"grid={grid} counts={counts} estimated={densityChunkCount} voxel={voxel}");
                 return;
             }
             float radius2 = common.meshGenerationRadius * common.meshGenerationRadius;
@@ -188,18 +210,29 @@ namespace PiDev.WorldFlow.Terrain
             }
             cellJobs = 0;
             ScheduleNode(Vector3Int.zero, Mathf.NextPowerOfTwo(Math.Max(counts.x, Math.Max(counts.y, counts.z))));
+            planTrace.Result($"grid={grid} chunks={densityChunks.Count} cells={cellJobs}");
         }
 
         TerrainLodPaint lodPaint;
-        bool spatialLod;
+        bool manualLod,planarLod,spatialLod;
+        bool HasLodMaps => (planarLod || spatialLod) && !lodPaint.Empty;
+
+        float LodBias(Bounds area)
+        {
+            float planar=planarLod ? lodPaint.Sample(area,lodPitch,false,lodMapOrigin) : 0;
+            float spatial=spatialLod ? lodPaint.Sample(area,lodPitch,true,lodMapOrigin) : 0;
+            // Preserve the finest positive request across overlapping maps.
+            return planar>0 || spatial>0 ? Mathf.Max(planar,spatial) : Mathf.Min(planar,spatial);
+        }
         float lodPitch;
+        Vector3 lodMapOrigin;
         int baseLod;
         int RequestedLevel(Bounds area,float distance2,float distance)
         {
             int level=Math.Min(baseLod,maxLevel);
-            while (level<maxLevel && distance2>=distance*distance) { ++level; distance*=2; }
-            if (maxLevel==0 || lodPaint.Empty || !Transitions) return level;
-            return TerrainLodRange.Bias(level,lodPaint.Sample(area,lodPitch,spatialLod),maxLevel);
+            while (!manualLod && level<maxLevel && distance2>=distance*distance) { ++level; distance*=2; }
+            if (maxLevel==0 || !HasLodMaps || !Transitions) return level;
+            return TerrainLodRange.Bias(level,LodBias(area),maxLevel);
         }
 
         static int EstimatedCount(Vector3Int size) =>

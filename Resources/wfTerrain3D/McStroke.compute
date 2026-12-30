@@ -1,0 +1,279 @@
+#pragma kernel StrokeVertices
+#pragma kernel StrokeIndices
+#pragma kernel ClearLayer
+#pragma kernel LayerVertices WF_LAYER
+#pragma kernel LayerIndices WF_LAYER
+#pragma kernel StrokePick
+#pragma kernel StrokeTint
+#pragma kernel CompactVertices
+#pragma kernel CompactIndices
+
+#include "MarchingCubesCommon.hlsl"
+#define WF_PAGE_LOOKUP_ONLY
+#include "../../Terrain3D/Resources/wfTerrain/TerrainBrush.hlsl"
+
+// Each positive-axis lattice edge owns one vertex. Each cell owns five triangle slots.
+RWByteAddressBuffer _StrokeVertices;
+RWByteAddressBuffer _StrokeIndices;
+uint _Side;
+float4 _BaseStep;
+int _FixedChannels;
+static const uint StrokeStride=92;
+RWStructuredBuffer<uint> _Remap;
+RWStructuredBuffer<uint2> _LayerCounts;
+uint _LayerSlot, _VertexCapacity, _IndexCapacity;
+uint _SlotCount;
+#ifdef WF_LAYER
+#define StrokeVertices LayerVertices
+#define StrokeIndices LayerIndices
+#endif
+
+[numthreads(64,1,1)]
+void ClearLayer(uint3 thread : SV_DispatchThreadID)
+{
+    uint i=_CubeStart+thread.x;
+    if (i==0)
+    {
+        for (uint s=0;s<_SlotCount;s++) _LayerCounts[_LayerSlot+s]=0;
+        _StrokeVertices.Store3(0,asuint(_BaseStep.xyz));
+    }
+    if (i<_VertexCapacity) _StrokeVertices.Store(i*StrokeStride+40,0u);
+    if (i<_IndexCapacity/3) _StrokeIndices.Store3(i*12,uint3(0,0,0));
+}
+
+uint Lattice(uint3 p)
+{
+    uint width=_Side+1;
+    return p.x+width*(p.y+width*p.z);
+}
+
+uint EdgeSlot(uint3 p,uint edge)
+{
+    uint2 ends=EdgeCorners(edge);
+    uint3 a=CornerOffset(ends.x), b=CornerOffset(ends.y);
+    uint axis=a.x!=b.x ? 0u : a.y!=b.y ? 1u : 2u;
+    return Lattice(p+min(a,b))*3u+axis;
+}
+
+[numthreads(64,1,1)]
+void StrokeVertices(uint3 thread : SV_DispatchThreadID)
+{
+    uint i=_CubeStart+thread.x;
+    if (i>=_CubeCount) return;
+    // Use the same linear vertex index as EdgeSlot, picking and compaction.
+    uint width=_Side+1;
+    uint node=i/3u;
+    uint axis=i%3u;
+    int3 p=int3(node%width,(node/width)%width,node/(width*width));
+    int3 q=p+int3(axis==0u,axis==1u,axis==2u);
+#ifdef WF_LAYER
+    _Remap[i]=0xffffffffu;
+    if (any(q>(int)_Side)) return;
+    Voxel a=Sample(p), b=Sample(q);
+    if ((a.density>0)==(b.density>0)) return;
+    uint slot;
+    InterlockedAdd(_LayerCounts[_LayerSlot].x,1u,slot);
+    if (slot>=_VertexCapacity) return;
+    _Remap[i]=slot;
+    uint address=slot*StrokeStride;
+#else
+    uint address=i*StrokeStride;
+    if (any(q>(int)_Side))
+    {
+        _StrokeVertices.Store(address+40,0u);
+        return;
+    }
+    Voxel a=Sample(p), b=Sample(q);
+    if ((a.density>0)==(b.density>0))
+    {
+        _StrokeVertices.Store(address+40,0u);
+        if (i==0) _StrokeVertices.Store3(0,asuint(_BaseStep.xyz));
+        return;
+    }
+
+#endif
+    float t=EdgeFraction(a.density,b.density);
+    float3 position=_BaseStep.xyz+lerp((float3)p,(float3)q,t)*_BaseStep.w;
+    float3 normal=lerp(DensityNormal(p),DensityNormal(q),t);
+    normal=dot(normal,normal)>MC_NORMAL_EPSILON_SQUARED ? normalize(normal) : float3(0,1,0);
+    float3 tangent=float3(1,0,0)-normal*normal.x;
+    tangent=dot(tangent,tangent)>MC_NORMAL_EPSILON_SQUARED ? normalize(tangent) : float3(0,0,1);
+    uint color=MixColor(a.color,b.color,t)|0xff000000u;
+    uint material=a.density>0 ? a.material : b.material;
+    float4 weights=float4(1,0,0,0);
+    float4 ids=float4(material,0,0,0);
+    if (_FixedChannels!=0)
+    {
+        ids=float4(0,1,2,3);
+        weights=1-saturate(abs(ids-(float)(material&3u)));
+    }
+    _StrokeVertices.Store3(address,asuint(position));
+    _StrokeVertices.Store3(address+12,asuint(normal));
+    _StrokeVertices.Store4(address+24,asuint(float4(tangent,-1)));
+    _StrokeVertices.Store(address+40,color);
+    _StrokeVertices.Store4(address+44,asuint(float4(position.xz,color&65535u,(color>>16)&255u)));
+    _StrokeVertices.Store4(address+60,asuint(weights));
+    _StrokeVertices.Store4(address+76,asuint(ids));
+}
+
+float _TintAlpha;
+[numthreads(64,1,1)]
+void StrokeTint(uint3 thread : SV_DispatchThreadID)
+{
+    uint i=_CubeStart+thread.x;
+    if (i>=_CubeCount) return;
+    uint addr=i*StrokeStride;
+    uint color=_StrokeVertices.Load(addr+40);
+    if (color==0) return;
+    float3 pos=mul(_SculptGrid,float4(asfloat(_StrokeVertices.Load3(addr)),1)).xyz;
+    int3 low=(int3)floor(pos);
+    float3 t=frac(pos);
+    float3 loss=0,add=0,limit=0;
+    [loop] for (uint j=0;j<8;j++)
+    {
+        int3 offset=int3(j&1,j>>2,(j>>1)&1);
+        int index=SculptAddress(low+offset,int2(0,2147483647));
+        if (index<0) continue;
+        float3 w=lerp(1-t,t,float3(offset));
+        float weight=w.x*w.y*w.z/255;
+        SculptCell s=_SculptCells[index];
+        loss+=weight*SculptBytes(s.attenuation).rgb;
+        add+=weight*SculptBytes(s.tint).rgb;
+        limit+=weight*SculptBytes(s.ceilingLoss).rgb;
+    }
+    float3 rgb=SculptBytes(color).rgb/255;
+    uint3 b=(uint3)round(255*saturate(lerp(rgb,min(1-limit,rgb*(1-loss)+add),saturate(_TintAlpha))));
+    _StrokeVertices.Store(addr+40,0xff000000u|b.x|(b.y<<8)|(b.z<<16));
+}
+
+// Two count words, fixed-capacity vertex range, then the packed index list.
+// The remap is indexed by the existing welded edge ID. No spatial search.
+RWByteAddressBuffer _Compact;
+uint _IndexStart;
+uint _SourceTriangle,_DestinationIndex,_OrderedSlots;
+[numthreads(64,1,1)]
+void CompactVertices(uint3 thread : SV_DispatchThreadID)
+{
+    uint i=_CubeStart+thread.x;
+    if (i>=_CubeCount) return;
+    uint src=i*StrokeStride;
+    if (_StrokeVertices.Load(src+40)==0)
+    {
+        _Remap[i]=0xffffffffu;
+        return;
+    }
+    uint slot;
+    _Compact.InterlockedAdd(0,1,slot);
+    _Remap[i]=slot;
+    if (slot>=_VertexCapacity) return;
+    uint dst=8+slot*StrokeStride;
+    uint2 baseTint=(uint2)asfloat(_StrokeVertices.Load2(src+52));
+    uint color=baseTint.x|(baseTint.y<<16)|0xff000000u;
+    _Compact.Store4(dst,_StrokeVertices.Load4(src));
+    _Compact.Store4(dst+16,_StrokeVertices.Load4(src+16));
+    _Compact.Store2(dst+32,_StrokeVertices.Load2(src+32));
+    _Compact.Store(dst+40,color);
+    _Compact.Store2(dst+44,_StrokeVertices.Load2(src+44));
+    _Compact.Store2(dst+52,asuint(SculptBytes(color).rg/255));
+    _Compact.Store4(dst+60,_StrokeVertices.Load4(src+60));
+    _Compact.Store4(dst+76,_StrokeVertices.Load4(src+76));
+}
+
+[numthreads(64,1,1)]
+void CompactIndices(uint3 thread : SV_DispatchThreadID)
+{
+    uint i=_CubeStart+thread.x;
+    if (i>=_CubeCount) return;
+    uint3 tri=_StrokeIndices.Load3((i+_SourceTriangle)*12);
+    if (tri.x==tri.y) return;
+    uint3 mapped=uint3(_Remap[tri.x],_Remap[tri.y],_Remap[tri.z]);
+    if (any(mapped==0xffffffffu)) return;
+    uint slot;
+    _Compact.InterlockedAdd(4,3,slot);
+    if (_OrderedSlots!=0) slot=_DestinationIndex+i*3;
+    if (slot+3>_IndexCapacity) return;
+    _Compact.Store3(_IndexStart+slot*4,mapped);
+}
+
+[numthreads(64,1,1)]
+void StrokeIndices(uint3 thread : SV_DispatchThreadID)
+{
+    uint i=_CubeStart+thread.x;
+    if (i>=_CubeCount) return;
+    int3 p=int3(i%_Side,(i/_Side)%_Side,i/(_Side*_Side));
+    uint mask=0;
+    if (all(p>=_MesherMin) && all(p<=_MesherMax))
+    {
+        [unroll]
+        for (uint c=0;c<MC_CORNER_COUNT;c++)
+            if (Sample(p+CornerOffset(c)).density>0) mask|=1u<<c;
+    }
+    uint row=mask*MC_TABLE_ROW_WIDTH;
+#ifdef WF_LAYER
+    if (mask==MC_EMPTY_CASE_MASK || mask==MC_FULL_CASE_MASK) return;
+#endif
+    [unroll]
+    for (uint k=0;k<MC_TABLE_TRIANGLE_INDEX_COUNT;k+=3)
+    {
+        uint3 triangleIndices=0;
+        int first=_TriangleTable[row+k];
+        if (first>=0)
+        {
+            triangleIndices.x=EdgeSlot(p,first);
+            triangleIndices.y=EdgeSlot(p,_TriangleTable[row+k+2]);
+            triangleIndices.z=EdgeSlot(p,_TriangleTable[row+k+1]);
+#ifdef WF_LAYER
+            uint3 mapped=uint3(_Remap[triangleIndices.x],_Remap[triangleIndices.y],_Remap[triangleIndices.z]);
+            uint offset;
+            InterlockedAdd(_LayerCounts[_LayerSlot].y,3u,offset);
+            if (offset+3<=_IndexCapacity && all(mapped!=0xffffffffu))
+                _StrokeIndices.Store3(offset*4,mapped);
+#else
+            // A slot is valid only when this dispatch wrote a crossing to it.
+            if (_StrokeVertices.Load(triangleIndices.x*StrokeStride+40)==0 ||
+                _StrokeVertices.Load(triangleIndices.y*StrokeStride+40)==0 ||
+                _StrokeVertices.Load(triangleIndices.z*StrokeStride+40)==0)
+                triangleIndices=0;
+#endif
+        }
+#ifndef WF_LAYER
+        _StrokeIndices.Store3((i*MC_TABLE_TRIANGLE_INDEX_COUNT+k)*4,triangleIndices);
+#endif
+    }
+}
+
+// Keep the upper 20 bits of the positive distance for ordering. The low
+// twelve bits carry a 6+6 bit octahedral normal in the same atomic update.
+RWStructuredBuffer<uint> _Pick;
+float3 _RayOrigin,_RayDirection;
+
+[numthreads(64,1,1)]
+void StrokePick(uint3 thread : SV_DispatchThreadID)
+{
+    uint i=_CubeStart+thread.x;
+    if (i>=_CubeCount) return;
+    [loop]
+    for (uint k=0;k<MC_TABLE_TRIANGLE_INDEX_COUNT;k+=3)
+    {
+        uint3 tri=_StrokeIndices.Load3((i*MC_TABLE_TRIANGLE_INDEX_COUNT+k)*4);
+        if (tri.x==tri.y) continue;
+        float3 a=asfloat(_StrokeVertices.Load3(tri.x*StrokeStride));
+        float3 ab=asfloat(_StrokeVertices.Load3(tri.y*StrokeStride))-a;
+        float3 ac=asfloat(_StrokeVertices.Load3(tri.z*StrokeStride))-a;
+        float3 n=cross(ab,ac);
+        float det=dot(_RayDirection,n);
+        if (abs(det)<MC_SURFACE_EPSILON) continue;
+        float3 offset=_RayOrigin-a;
+        float distance=-dot(offset,n)/det;
+        if (distance<=0) continue;
+        float3 h=cross(offset,_RayDirection);
+        float u=-dot(h,ac)/det, v=dot(h,ab)/det;
+        if (u<0 || v<0 || u+v>1) continue;
+        if (det>0) n=-n;
+        n/=abs(n.x)+abs(n.y)+abs(n.z);
+        float2 oct=n.xy;
+        if (n.z<0) oct=(1-abs(n.yx))*float2(n.x<0 ? -1 : 1,n.y<0 ? -1 : 1);
+        uint2 packed=(uint2)round(saturate(oct*.5+.5)*63);
+        InterlockedMin(_Pick[0],(asuint(distance)&0xfffff000u)|(packed.x<<6)|packed.y);
+    }
+}

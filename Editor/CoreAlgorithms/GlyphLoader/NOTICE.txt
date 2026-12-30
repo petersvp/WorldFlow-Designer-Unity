@@ -1,0 +1,5 @@
+WaterTrans.GlyphLoader 1.0.0-beta3 (MIT, see LICENSE.txt).
+Unmodified .NET Standard 2.0 assembly from https://www.nuget.org/packages/WaterTrans.GlyphLoader/1.0.0-beta3
+Source https://github.com/WaterTrans/GlyphLoader/tree/v1.0-beta3
+Retired binary, excluded from Unity import. The editor compiles the MIT-licensed
+GlyphLoader-CFF2 fork from source (https://github.com/petersvp/GlyphLoader-CFF2).

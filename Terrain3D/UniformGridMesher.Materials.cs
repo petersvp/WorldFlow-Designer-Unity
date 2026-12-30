@@ -199,7 +199,7 @@ namespace PiDev.WorldFlow.Terrain
             mesh.RecalculateBounds();
         }
 
-        static void BindArrays(TerrainCommonSettings settings, MaterialPropertyBlock block, int slot)
+        internal static void BindArrays(TerrainCommonSettings settings, MaterialPropertyBlock block, int slot)
         {
             var arrays = settings.texture2DArrays;
             bool slots = settings.materialMode == MeshingMaterialMode.MaterialSlots;

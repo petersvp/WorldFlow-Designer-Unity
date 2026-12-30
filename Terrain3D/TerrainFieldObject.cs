@@ -13,6 +13,20 @@ namespace PiDev.WorldFlow.Terrain
         bool DensityBake => VolumeSettings != null && !VolumeSettings.UseResident;
         public TerrainCommonSettings commonSettings = new();
         [HideInInspector] public TerrainLodPaint lodPaint=new();
+        public Vector3 LodMapOrigin
+        {
+            get
+            {
+                if (VolumeSettings!=null) return VolumeSettings.chunkingOffset;
+                var offset=((HeightfieldObject)this).heightfieldSettings.chunkingOffset;
+                return new Vector3(offset.x,0,offset.y);
+            }
+        }
+        public float LodMapPitch => TerrainLodPaint.SampleStride*(VolumeSettings!=null
+            ? VolumeSettings.voxelSize : ((HeightfieldObject)this).heightfieldSettings.meshSampleSpacing);
+        public TerrainLodMode lodMode;
+        [HideInInspector] public bool planarLodMap=true,volumeLodMap;
+        public bool CanPaintLod => lodMode!=TerrainLodMode.Automatic && (planarLodMap || (VolumeSettings!=null && volumeLodMap));
 
         [Tooltip("Terrain-object-local convex hull cutters and mask behavior for this terrain.")]
         public ClippingSettings clippingSettings = new();
@@ -60,7 +74,11 @@ namespace PiDev.WorldFlow.Terrain
         {
             if (ChunkDebug.Enabled) ChunkDebug.Log(this,$"Request local {localBounds} • full pending={requested}");
             editFocus=localBounds.center;
-            if (chunkGenerator!=null) chunkGenerator.brush=editFocus;
+            if (chunkGenerator!=null)
+            {
+                chunkGenerator.brush=editFocus;
+                if (publishingChunks && VolumeSettings!=null) chunkGenerator.SupersedeQueuedOutputs(localBounds);
+            }
             if (requested) { QueueEditorChunkBake(); return; }
             dirtyRegions ??= new();
             dirtyRegions.Add(localBounds);
@@ -169,7 +187,7 @@ namespace PiDev.WorldFlow.Terrain
         protected void OnEnable()
         {
 #if UNITY_EDITOR
-            UnityEditor.Undo.undoRedoPerformed += ReloadChunkBakes;
+            UnityEditor.Undo.undoRedoEvent += ReloadChunkBakes;
 #endif
             lastInputs=Application.IsPlaying(gameObject) && commonSettings.terrainIsRuntimeDynamic ? InputSignature() : null;
             BindChunkBakes();

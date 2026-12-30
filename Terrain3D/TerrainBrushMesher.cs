@@ -36,6 +36,7 @@ namespace PiDev.WorldFlow.Terrain
             if (staging==null || staging.Length<length) staging=new SculptVolume.Cell[length];
             bool rebuild=uploadedPages.Count!=count || pageTable==null || pageTable.Length!=capacity;
             int first=-1;
+            SculptVolume.GpuStroke stroke=null;
             for (int i=0;i<count;i++)
             {
                 var page=visiblePages[i];
@@ -47,12 +48,21 @@ namespace PiDev.WorldFlow.Terrain
                     first=-1;
                     continue;
                 }
+                if (page.stroke!=null)
+                {
+                    if (first>=0) brushBuffer.SetData(staging,first*pageSize,first*pageSize,(i-first)*pageSize);
+                    first=-1;
+                    stroke=page.stroke;
+                    uploadedPages[i]=(page,page.revision);
+                    continue;
+                }
                 if (first<0) first=i;
                 page.Cells.CopyTo(staging.AsSpan(i*pageSize,pageSize));
                 uploadedPages[i]=(page,page.revision);
             }
             if (uploadedPages.Count>count) uploadedPages.RemoveRange(count,uploadedPages.Count-count);
             if (first>=0) brushBuffer.SetData(staging,first*pageSize,first*pageSize,length-first*pageSize);
+            stroke?.CopyToMesher(visiblePages,brushBuffer);
             if (!rebuild) return;
             if (pageTable==null || pageTable.Length!=capacity) pageTable=new BrushPage[capacity];
             else System.Array.Clear(pageTable,0,capacity);

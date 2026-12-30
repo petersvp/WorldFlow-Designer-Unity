@@ -73,6 +73,7 @@ namespace PiDev.WorldFlow.Editor
                     FloorPlanTool.Panel();
                 else if (CoreToolActive && WorldFlowEditor.context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
                     VolumeTool.Panel();
+                else if (!CoreToolActive && VolumeTool.SelectedPanel()) { }
                 else if (CoreToolActive || !TerrainSculpt.DrawControls())
                     EditorGUILayout.LabelField("TODO: Subtool for " + displayName,EditorStyles.wordWrappedLabel);
                 if (EditorGUI.EndChangeCheck()) SceneView.RepaintAll();

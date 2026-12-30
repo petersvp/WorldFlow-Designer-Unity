@@ -132,9 +132,11 @@ namespace PiDev.WorldFlow.Terrain
 
         public IEnumerable<int> Readback<T>(ComputeBuffer source,T[] target,int count,int stride) where T : struct
         {
+            using var transfer=new BakeTrace($"count={count} stride={stride} bytes={(long)count*stride}");
             if (!deferred || !SystemInfo.supportsAsyncGPUReadback)
             {
                 source.GetData(target,0,0,count);
+                transfer.Result($"sync count={count}");
                 yield break;
             }
             bool done = false, failed = false;
@@ -145,14 +147,17 @@ namespace PiDev.WorldFlow.Terrain
                 done = true;
             });
             while (!done) yield return 0;
+            transfer.Result($"async count={count} failed={failed}");
             if (failed) throw new InvalidOperationException("GPU terrain readback failed.");
         }
 
         IEnumerable<int> ReadCommands(uint[] target,int words)
         {
+            using var transfer=new BakeTrace($"words={words} bytes={(long)words*sizeof(uint)}");
             if (!deferred || !SystemInfo.supportsAsyncGPUReadback)
             {
                 drawArgs.GetData(target,0,0,words);
+                transfer.Result($"sync words={words}");
                 yield break;
             }
             bool done = false, failed = false;
@@ -163,6 +168,7 @@ namespace PiDev.WorldFlow.Terrain
                 done = true;
             });
             while (!done) yield return 0;
+            transfer.Result($"async words={words} failed={failed}");
             if (failed) throw new InvalidOperationException("GPU terrain count readback failed.");
         }
 
@@ -189,14 +195,17 @@ namespace PiDev.WorldFlow.Terrain
 
         void PrioritizeDensity(int first=0)
         {
-            if (!deferred) return;
+            using var priorityTrace=new BakeTrace($"first={first} jobs={bakeJobs.Count} brush={brush}");
+            if (!deferred) { priorityTrace.Result("not deferred"); return; }
             var scores = new Dictionary<Vector3Int,double>();
             var size = Vector3.one*(OutputSide*voxel);
-            foreach (var b in bakeJobs)
+            for (int i=first;i<bakeJobs.Count;i++)
             {
+                var b=bakeJobs[i];
                 var key = b.start/OutputSide;
-                if (!scores.ContainsKey(key))
-                    scores.Add(key,Priority(new Bounds(fieldMin+(Vector3)(key*OutputSide)*voxel+size*0.5f,size)));
+                if (scores.ContainsKey(key)) continue;
+                var box=new Bounds(fieldMin+(Vector3)(key*OutputSide)*voxel+size*0.5f,size);
+                scores.Add(key,!FullChunkBake && brush.HasValue ? box.SqrDistance(brush.Value) : Priority(box));
             }
             bakeJobs.Sort(first,bakeJobs.Count-first,Comparer<DensityChunk>.Create((a,b) =>
             {
@@ -206,6 +215,7 @@ namespace PiDev.WorldFlow.Terrain
                 if (x.z!=y.z) return x.z.CompareTo(y.z);
                 return x.y!=y.y ? x.y.CompareTo(y.y) : x.x.CompareTo(y.x);
             }));
+            priorityTrace.Result($"ranked={scores.Count} firstKey={(first<bakeJobs.Count?bakeJobs[first].start/OutputSide:default)}");
         }
 
         // Probe one bounded window of off-screen work at a time. Never exclude a
@@ -214,8 +224,9 @@ namespace PiDev.WorldFlow.Terrain
         ComputeBuffer probeOrigins, probes;
         IEnumerable<int> ProbeVolume(int start,Action<int> advance)
         {
+            using var probeTrace=new BakeTrace($"start={start} jobs={bakeJobs.Count}");
             advance(bakeJobs.Count);
-            if (Subdivision!=1 || !deferred || !FullChunkBake || viewPlanes==null) yield break;
+            if (Subdivision!=1 || !deferred || !FullChunkBake || viewPlanes==null) { probeTrace.Result($"disabled next={bakeJobs.Count}"); yield break; }
             PiDev.WorldFlow.Noise.Graph.NFLGraphNodeResult graph=null;
             foreach (var layer in densityLayers)
             {
@@ -232,7 +243,7 @@ namespace PiDev.WorldFlow.Terrain
                     break;
                 }
             }
-            if (graph==null) yield break;
+            if (graph==null) { probeTrace.Result($"no graph next={bakeJobs.Count}"); yield break; }
             var size=Vector3.one*(n*voxel);
             var positions=new List<Vector3Int>(ProbeWindow);
             int end=start;
@@ -241,14 +252,14 @@ namespace PiDev.WorldFlow.Terrain
                 var key=bakeJobs[end].start/n;
                 if (Visible(new Bounds(fieldMin+(Vector3)(key*n)*voxel+size*.5f,size)))
                 {
-                    if (end==start) { advance(start+1); yield break; }
+                    if (end==start) { advance(start+1); probeTrace.Result($"skip next={start+1}"); yield break; }
                     break;
                 }
                 positions.Add(key*n);
                 do { ++end; } while (end<bakeJobs.Count && bakeJobs[end].start/n==key);
             }
             advance(end);
-            if (positions.Count<2) yield break;
+            if (positions.Count<2) { probeTrace.Result($"positions={positions.Count} next={end}"); yield break; }
             int total=positions.Count*Corners;
             Reserve(ref probeOrigins,positions.Count,3*sizeof(int));
             Reserve(ref probes,total,sizeof(float));
@@ -277,6 +288,7 @@ namespace PiDev.WorldFlow.Terrain
             }
             bakeJobs.Sort(start,end-start,Comparer<DensityChunk>.Create((a,b)=>
                 ranks[a.start/n].CompareTo(ranks[b.start/n])));
+                probeTrace.Result($"ranked={ranks.Count} next={end}");
 
             void SetProbe(float frequency,float amplitude,float bias,Vector3 offset)
             {

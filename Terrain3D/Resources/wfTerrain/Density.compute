@@ -2,6 +2,8 @@
 #pragma kernel ProgramField WF_FIELD_PROGRAM
 #pragma kernel BrushField
 #pragma kernel GraphProgramField WF_FIELD_PROGRAM WF_GRAPH_PROGRAM
+#pragma kernel McTestField WF_FIELD_PROGRAM WF_MCTEST
+#pragma kernel GraphMcTestField WF_FIELD_PROGRAM WF_GRAPH_PROGRAM WF_MCTEST
 #pragma kernel ProgramMesh WF_FIELD_PROGRAM WF_TILE
 #pragma kernel BoundaryMesh WF_FIELD_PROGRAM WF_TILE WF_TILE_PALETTE WF_BOUNDARIES
 #pragma kernel GraphBoundaryMesh WF_FIELD_PROGRAM WF_TILE WF_TILE_PALETTE WF_BOUNDARIES WF_GRAPH_PROGRAM
@@ -27,6 +29,7 @@
 #pragma kernel InspectDensity
 #pragma kernel Prefix
 #pragma kernel Emit
+#pragma kernel HermiteEdges
 #pragma kernel HermiteCells
 #pragma kernel MergeHermite
 #pragma kernel ReduceHermite WF_DC_REDUCE
@@ -76,7 +79,17 @@ int _ChunkSide;
 
 uint Index3(int3 p, int3 size) { return p.x + size.x*(p.y + size.y*p.z); }
 int3 Coord3(uint i, uint3 size) { return int3(i%size.x,(i/size.x)%size.y,i/(size.x*size.y)); }
-uint Address(int3 p) { return Index3(p-_StorageMin+1,_StorageSize+3); }
+uint _PackedField;
+// Per-invocation lattice selected by FindCell. The field pass writes directly
+// to the same prefix offsets using world-lattice coordinates for the inputs.
+static int3 packedMin=0,packedSize=1;
+static uint packedBase=0;
+static int packedStep=1;
+uint Address(int3 p)
+{
+    if (_PackedField!=0) return packedBase+Index3((p-packedMin)/packedStep+1,packedSize);
+    return Index3(p-_StorageMin+1,_StorageSize+3);
+}
 uint CellAddress(int3 p) { return Index3(p-_StorageMin,_StorageSize); }
 int3 CellPosition(uint i) { return _StorageMin+Coord3(i,_StorageSize); }
 int3 NodePosition(uint id, int stepSize) { return _NodeMin + Coord3(_First+id,_NodeSize)*stepSize; }
@@ -126,7 +139,9 @@ Field ReadField(uint index)
 #else
     uint i = index*_FieldWords;
     Field f;
-    f.pointValue = float4(_StorageMin+Coord3(index,_StorageSize+3)-1,asfloat(_Values[i]));
+    int3 lattice=_PackedField!=0 ? packedMin+(Coord3(index-packedBase,packedSize)-1)*packedStep :
+        _StorageMin+Coord3(index,_StorageSize+3)-1;
+    f.pointValue = float4(lattice,asfloat(_Values[i]));
     if (_FieldWords>_AttributeWords)
         f.pointValue.xyz = asfloat(uint3(_Values[i+_AttributeWords],_Values[i+_AttributeWords+1],_Values[i+_AttributeWords+2]));
     f.tint = 0xffffffu;
@@ -174,7 +189,7 @@ void WriteField(uint index,Field f)
 float3 Gradient(int3 p)
 {
     p = clamp(p,0,_Grid);
-    int3 x = int3(1,0,0), y = x.zxy, z = x.yzx;
+    int3 x = int3(_PackedField!=0 ? packedStep : 1,0,0), y = x.zxy, z = x.yzx;
     return 0.5*float3(Value(p+x)-Value(p-x),Value(p+y)-Value(p-y),Value(p+z)-Value(p-z));
 }
 

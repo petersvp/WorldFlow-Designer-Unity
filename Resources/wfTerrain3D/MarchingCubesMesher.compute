@@ -1,5 +1,15 @@
 #pragma kernel Count
 #pragma kernel Emit
+#pragma kernel EmitMcTest WF_MC_APPEND
+#pragma kernel EmitSurface WF_MC_SURFACE
+
+#ifdef WF_MC_SURFACE
+#define Emit EmitSurface
+#endif
+
+#ifdef WF_MC_APPEND
+#define Emit EmitMcTest
+#endif
 
 // Kernel entry points only; shared sampling, Cubic behavior, and Exact clipping live in includes.
 #include "MarchingCubesCommon.hlsl"

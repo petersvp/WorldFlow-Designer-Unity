@@ -1,0 +1,31 @@
+#pragma kernel PackMcTest
+#include "Packages/com.pidev.worldflow/Resources/wfTerrain3D/VoxelLayout.hlsl"
+
+StructuredBuffer<uint> _Field;
+RWStructuredBuffer<Voxel> _Output;
+uint _First, _Count, _Words, _Pitch, _Pages, _PageBase;
+
+// Field order is X, Y, Z. The one-sample normal halo starts at (-1,-1,-1).
+[numthreads(64,1,1)]
+void PackMcTest(uint id : SV_DispatchThreadID)
+{
+    if (id>=_Count) return;
+    uint i=_First+id;
+    int3 p=int3(i%_Pitch,(i/_Pitch)%_Pitch,i/(_Pitch*_Pitch))-1;
+    uint3 page=(uint3)((p>>(int)GPU_CHUNK_COORD_BITS)+1);
+    uint index=_PageBase+page.x+_Pages*(page.y+_Pages*page.z);
+    uint src=i*_Words;
+    Voxel v=(Voxel)0;
+    v.density=asfloat(_Field[src]);
+    v.color=0xffffffffu;
+    if (_Words>1) v.color=_Field[src+1] | 0xff000000u;
+    // McTest stores a single material at each lattice sample.
+    if (_Words>2)
+    {
+        uint best=0;
+        [unroll] for (uint k=1;k<4;k++)
+            if (asfloat(_Field[src+3+k])>asfloat(_Field[src+3+best])) best=k;
+        v.material=(_Field[src+2]>>(best*8u))&255u;
+    }
+    _Output[ChunkVoxelIndex(index,ChunkLocalIndex((uint3)p & GPU_CHUNK_COORD_MASK))]=v;
+}

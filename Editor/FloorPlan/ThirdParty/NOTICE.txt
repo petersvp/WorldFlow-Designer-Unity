@@ -1,0 +1,10 @@
+Editor-only FloorPlan reference import dependencies
+
+ACadSharp 3.8.67 (MIT), https://github.com/DomCR/ACadSharp/tree/v3.8.67
+Unmodified lib/net48/ACadSharp.dll from https://www.nuget.org/packages/ACadSharp/3.8.67
+Includes CSUtilities and CSMath from https://github.com/DomCR/CSUtilities (MIT).
+See ACadSharp/LICENSE.txt and CSUtilities-LICENSE.txt.
+Requires the System.Memory API in the editor.
+
+SvgPathProperties 1.1.2 (MIT), https://github.com/zHaytam/SvgPathProperties/tree/1b0b616d53ae38d98ba0ec54bad8d2d8ffe07ed9
+Unmodified library C# sources only. See SvgPathProperties/LICENSE.txt.

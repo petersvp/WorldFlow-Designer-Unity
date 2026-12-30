@@ -11,6 +11,7 @@ void SetTint(inout Vertex v, float3 rgb)
     v.normal.w = rgb.z;
 }
 
+uint _BatchAppend;
 void WriteSurface(Block block, Vertex a, Vertex b, Vertex c)
 {
     uint slot = CommandIndex(block,a,b,c);
@@ -18,7 +19,14 @@ void WriteSurface(Block block, Vertex a, Vertex b, Vertex c)
     _Args.InterlockedAdd(slot*16,3,dst);
 #if !defined(WF_COUNT_ONLY) && !defined(WF_CONTOUR_COUNT)
 #ifndef WF_TILE
-    dst = PhysicalVertex(dst+_Args.Load(slot*16+8));
+    if (_BatchAppend!=0)
+    {
+        // The fourth word of the first bake command is the shared append cursor.
+        // Per-block counts remain available for the worker and overflow retry.
+        _Args.InterlockedAdd(12,3,dst);
+        a.position.w=float(slot);
+    }
+    else dst = PhysicalVertex(dst+_Args.Load(slot*16+8));
 #endif
     if (dst+2 >= _Capacity) return;
     _Vertices[dst] = a; _Vertices[dst+1] = b; _Vertices[dst+2] = c;

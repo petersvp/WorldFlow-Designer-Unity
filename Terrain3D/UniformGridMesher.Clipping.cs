@@ -10,7 +10,8 @@ namespace PiDev.WorldFlow.Terrain
         void ClipBake(ref Vertex[] data, ref int[] triangles, int used, List<int> clippedSlots, bool cutHeight,bool edgeTags)
         {
             const int Triangle = 3;
-            const int heightHull = -1, cameraHull = -2;
+            const int heightHull = -1, cameraHull = -2, volumeHull = -3;
+            const int boxPlanes=6;
             Vertex[] grid = data;
             var cuts = new List<Vertex>();
             Vertex Get(int index) => index < grid.Length ? grid[index] : cuts[index - grid.Length];
@@ -34,6 +35,8 @@ namespace PiDev.WorldFlow.Terrain
                 pending.Add(triangles[i]);
                 pending.Add(triangles[i + 1]);
                 pending.Add(triangles[i + 2]);
+                if (densityOutput && LegacyMcTest && clipVolume)
+                    for (int plane=0;plane<boxPlanes && pending.Count>0;plane++) CutPlane(volumeHull,plane);
                 if (cutHeight)
                 {
                     CutPlane(heightHull,0);
@@ -82,6 +85,11 @@ namespace PiDev.WorldFlow.Terrain
                 {
                     Vector3 p=TerrainPosition(index);
                     if (hull==cameraHull) return -viewPlanes[plane].GetDistanceToPoint(priorityMatrix.MultiplyPoint3x4(p));
+                    if (hull==volumeHull)
+                    {
+                        int axis=plane/2;
+                        return (plane&1)==0 ? bounds.min[axis]-p[axis] : p[axis]-bounds.max[axis];
+                    }
                     return plane==0 ? bounds.min.y-p.y : p.y-bounds.max.y;
                 }
                 for (int j=0; j<pending.Count; j+=Triangle)
@@ -222,6 +230,11 @@ namespace PiDev.WorldFlow.Terrain
                     uv = Vector4.LerpUnclamped(x.uv, y.uv, t)
                 };
                 if (hull == heightHull) cut.position.y = (plane == 0 ? bounds.min.y : bounds.max.y)-origin.y;
+                if (hull==volumeHull)
+                {
+                    int axis=plane/2;
+                    cut.position[axis]=((plane&1)==0 ? bounds.min[axis] : bounds.max[axis])-origin[axis];
+                }
                 if (edgeTags) cut.position.w=t<=.5f ? x.position.w : y.position.w;
                 InterpolateBiome(ref cut, x, y, t);
                 cuts.Add(cut);

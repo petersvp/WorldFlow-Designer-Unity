@@ -77,7 +77,8 @@ namespace PiDev.WorldFlow.Editor
             return selected != null &&
                 (selected.GetComponentInParent<CanvasObject>(true) != null ||
                 selected.GetComponentInParent<WorldFlowCanvas>(true) != null ||
-                 selected.GetComponentInParent<CanvasLayer>(true) != null);
+                 selected.GetComponentInParent<CanvasLayer>(true) != null ||
+                 selected.GetComponent<BrushSource>() != null);
         }
 
         public override void OnGUI()
@@ -118,7 +119,16 @@ namespace PiDev.WorldFlow.Editor
                 if (canvasObject is TerrainFieldObject terrain &&
                     ToolbarButton("wfSurface", "Bake", "Bake terrain chunks and log CPU and GPU calls", buttonStyle, ContentType.Text))
                 {
+                    BakeTrace.Reset("Bake",terrain);
+                    TerrainSculpt.FinishSculptSession(false);
                     terrain.BakeWithDiagnostics(null);
+                }
+                if (canvasObject is TerrainFieldObject output &&
+                    ToolbarButton("wfSurface","Fuck","Delete generated [Meshes] and cancel this terrain bake",buttonStyle,ContentType.Text))
+                {
+                    BakeTrace.Reset("Fuck",output);
+                    output.DeleteGeneratedMeshes();
+                    TerrainSculpt.FinishSculptSession(false);
                 }
             }
             ChunkDebug.Enabled=GUILayout.Toggle(ChunkDebug.Enabled,

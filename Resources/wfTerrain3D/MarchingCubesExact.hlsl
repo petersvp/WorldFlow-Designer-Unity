@@ -68,6 +68,13 @@ void ResolveTriangleLabels(inout Vertex a, inout Vertex b, inout Vertex c,
     }
 }
 
+#ifdef WF_MC_APPEND
+uint _McHeader, _McStart, _McCapacity;
+#endif
+
+#ifdef WF_MC_SURFACE
+#include "McSurface.hlsl"
+#else
 void WriteOutputTriangle(Vertex a, Vertex b, Vertex c)
 {
     OutputTriangle outputTriangle;
@@ -75,9 +82,18 @@ void WriteOutputTriangle(Vertex a, Vertex b, Vertex c)
     outputTriangle.b = b;
     outputTriangle.c = c;
     uint outputIndex;
+#ifdef WF_MC_APPEND
+    // Header records precede disjoint output slices. Count even discarded
+    // triangles so an overflowing slice can be retried at its exact size.
+    InterlockedAdd(_Triangles[_McHeader].a.material, 1u, outputIndex);
+    if (outputIndex >= _McCapacity) return;
+    outputIndex += _McStart;
+#else
     InterlockedAdd(_TriangleCount[0], 1u, outputIndex);
+#endif
     _Triangles[outputIndex] = outputTriangle;
 }
+#endif
 
 void WriteSimpleSurfaceTriangle(Vertex a, Vertex b, Vertex c, uint cubeMaterial, uint cubeColor)
 {

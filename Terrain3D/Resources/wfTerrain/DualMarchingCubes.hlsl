@@ -7,6 +7,7 @@ RWStructuredBuffer<uint> _Links;
 RWStructuredBuffer<uint> _DualValues;
 RWStructuredBuffer<float3> _DualNormals;
 int _Size, _MaxSide, _LodSide;
+uint _InterpolateDual;
 
 // Every painted block overlapped by a parent must permit its collapse.
 int LeafLimit(int3 p,int side)
@@ -125,11 +126,21 @@ void DualPoints(uint id : SV_DispatchThreadID)
     if (leaf != index) return;
     int3 low = floor(q);
     float3 t = frac(q), gradient = 0;
+    float interpolated=0;
     [unroll] for (uint k=0; k<8; ++k)
     {
         int3 offset = Corner(k);
         float3 w = lerp(1-t,t,float3(offset));
         gradient += Gradient(low+offset)*w.x*w.y*w.z;
+        if (_InterpolateDual!=0) interpolated+=Value(low+offset)*w.x*w.y*w.z;
+    }
+    if (_InterpolateDual!=0)
+    {
+        // Keep discrete palette IDs, weights and tags from the same corner.
+        uint nearest=Address(low+int3(t>=0.5))*_FieldWords;
+        _DualValues[index*_FieldWords]=asuint(interpolated);
+        for (uint word=1;word<_AttributeWords;word++)
+            _DualValues[index*_FieldWords+word]=_Values[nearest+word];
     }
     _DualNormals[index] = -gradient;
 }

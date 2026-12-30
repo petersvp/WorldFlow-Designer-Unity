@@ -32,6 +32,9 @@ namespace PiDev.WorldFlow.Terrain
             // Use baked output otherwise. Determine resident suitability using the proposed per-hardware benchmark
             // plan in Prompt2. Its budget and workload values are proposals, not established requirements.
             DualMarchingCubes,
+
+            [InspectorName("Legacy McTest")]
+            LegacyMcTest,
         }
 
         public enum LayerBlendMode

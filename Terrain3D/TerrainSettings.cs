@@ -91,6 +91,8 @@ namespace PiDev.WorldFlow.Terrain
         TexCoord7 = 1 << 10,
     }
 
+    public enum ClippingPrecision { Exact, Fast }
+
     public enum ClippingMode
     {
         Inclusive,
@@ -105,7 +107,8 @@ namespace PiDev.WorldFlow.Terrain
     /// Heightfields and density fields combine inline hulls and active Volume descendants into
     /// one union. Disabled layers exclude their cutters. Each nonempty hull needs four or more
     /// non-coplanar points. Resident rendering masks fragments without changing grid connectivity.
-    /// Baking splits triangles against the same planes after readback and leaves cut edges open.
+    /// Fast clipping accepts whole triangles. Exact clipping splits them against the hull
+    /// planes and leaves cut edges open. Brush hulls can override this mode.
     /// </remarks>
     [Serializable]
     public class ClippingSettings
@@ -116,6 +119,9 @@ namespace PiDev.WorldFlow.Terrain
         /// <summary>Inclusive keeps terrain inside hulls. Exclusive keeps terrain outside hulls.</summary>
         [Tooltip("Inclusive keeps the union of inline and active scene hulls. Exclusive removes it. With no hulls, Inclusive Clipping Is Strict controls visibility in Inclusive mode.")]
         public ClippingMode defaultClippingMode = ClippingMode.Inclusive;
+
+        [Tooltip("Fast keeps or removes whole triangles. Exact splits triangles at the hull planes.")]
+        public ClippingPrecision precision;
 
         /// <summary>With Inclusive mode and no hulls, true hides all terrain. False shows all terrain until a hull is added.</summary>
         [Tooltip("In Inclusive mode, hide the terrain when there are no inline or active scene hulls. Otherwise show everything until a hull is added.")]
@@ -287,7 +293,6 @@ namespace PiDev.WorldFlow.Terrain
         [Min(1), Tooltip("Shared GPU pool in triangles, rounded up to 16-triangle pages. Each nonempty chunk uses whole pages. Overflow hides the affected batch. Increase capacity and request a full rebuild.")]
         public int residentTriangleCapacity = 65536;
 
-        public TerrainLodMode lodMode;
         public TerrainLodRange lodRange=new();
 
         [Min(0.0001f), Tooltip("Height difference in local units at which a height-based density saturates to +/-1.")]
@@ -312,10 +317,14 @@ namespace PiDev.WorldFlow.Terrain
     [Serializable]
     public class DensityFieldSettings : VolumeFieldSettings
     {
-        public override bool UseResident => resident && meshingMode != DensityFieldObject.MeshingMode.DualMarchingCubes;
+        public override bool UseResident => resident && meshingMode != DensityFieldObject.MeshingMode.DualMarchingCubes &&
+            meshingMode != DensityFieldObject.MeshingMode.LegacyMcTest;
 
         [Min(0), Tooltip("Maximum RMS tangent-plane fit residual for an adaptive dual-grid leaf.")]
         public float dualError = 0.02f;
+
+        [Tooltip("Dual MC evaluates procedural layers at fitted dual points. Turn off to interpolate the sampled field instead.")]
+        public bool highQualityDensity=true;
 
         [Tooltip("The algorithm used to extract geometry from the density field.")]
         public DensityFieldObject.MeshingMode meshingMode = DensityFieldObject.MeshingMode.MarchingCubes;

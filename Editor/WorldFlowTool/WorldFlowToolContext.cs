@@ -14,7 +14,7 @@ namespace PiDev.WorldFlow.Editor
         {
             previousHidden=Tools.hidden;
             WorldFlowEditor.CoreToolChanged+=UpdateHandles;
-            ToolManager.activeToolChanged+=VolumeTool.Cancel;
+            ToolManager.activeToolChanged+=VolumeTool.ToolChanged;
             ToolManager.activeToolChanged+=FloorPlanTool.Cancel;
             UpdateHandles();
         }
@@ -33,7 +33,7 @@ namespace PiDev.WorldFlow.Editor
         public override void OnWillBeDeactivated()
         {
             WorldFlowEditor.CoreToolChanged-=UpdateHandles;
-            ToolManager.activeToolChanged-=VolumeTool.Cancel;
+            ToolManager.activeToolChanged-=VolumeTool.ToolChanged;
             ToolManager.activeToolChanged-=FloorPlanTool.Cancel;
             FloorPlanTool.Cancel();
             Tools.hidden=previousHidden;
