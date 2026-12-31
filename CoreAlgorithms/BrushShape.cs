@@ -29,8 +29,8 @@ namespace PiDev.WorldFlow.Core
     public class BrushShape : VolumeBase, IBrushShape
     {
         [HideInInspector] public string id = Guid.NewGuid().ToString("N");
-        public bool bound = true, visible = true, locked;
-        public long order; public BrushOperation operation;
+        public bool visible = true, locked;
+        public BrushOperation operation;
         public bool metadataOnly;
         public Material material;
         public List<BrushFaceSettings> faceSettings=new();

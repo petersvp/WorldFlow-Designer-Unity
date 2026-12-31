@@ -32,7 +32,7 @@ namespace PiDev.WorldFlow.FloorPlan
             {
                 foreach (var shape in source.shapes.entries)
                 {
-                    if (!shape.visible || !shape.bound || scope==null && shape.operation!=BrushOperation.Difference && !shape.metadataOnly) continue;
+                    if (!shape.visible || scope==null && shape.operation!=BrushOperation.Difference && !shape.metadataOnly) continue;
                     var m=plane.Matrix.inverse*source.transform.localToWorldMatrix;
                     var faces=BrushBoolean.Generate(shape,m,shape.id);
                     if (faces.Count==0 || shape.surfaceOnly && shape.kind==BrushKind.Mesh) continue;

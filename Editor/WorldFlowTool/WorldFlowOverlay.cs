@@ -78,7 +78,7 @@ namespace PiDev.WorldFlow.Editor
                 (selected.GetComponentInParent<CanvasObject>(true) != null ||
                 selected.GetComponentInParent<WorldFlowCanvas>(true) != null ||
                  selected.GetComponentInParent<CanvasLayer>(true) != null ||
-                 selected.GetComponent<BrushSource>() != null);
+                 selected.GetComponentInParent<BrushSource>(true) != null);
         }
 
         public override void OnGUI()
@@ -87,6 +87,14 @@ namespace PiDev.WorldFlow.Editor
             WorldFlowCanvas canvas = selected != null ? selected.GetComponentInParent<WorldFlowCanvas>(true) : null;
             CanvasObject canvasObject = selected != null ? selected.GetComponentInParent<CanvasObject>(true) : null;
             CanvasLayer layer = selected != null ? selected.GetComponentInParent<CanvasLayer>(true) : null;
+            BrushSource source = selected != null ? selected.GetComponentInParent<BrushSource>(true) : null;
+            if (source != null)
+            {
+                if (canvasObject == null) canvasObject = source.Owner;
+                if (layer == null) layer = source.Layer as CanvasLayer;
+                if (canvas == null && canvasObject != null)
+                    canvas = canvasObject.GetComponentInParent<WorldFlowCanvas>(true);
+            }
             // A canvas alone or a selection outside a WorldFlow object uses the full creation row.
             bool showFullCreate = canvasObject == null && layer == null;
 
@@ -179,8 +187,8 @@ namespace PiDev.WorldFlow.Editor
         private static void DrawCoreObjectsFactory(GUIStyle buttonStyle)
         {
             DrawCoreObjectToggle("fpSpline", "Create Spline", WorldFlowEditorContext.CoreObjectTool.Spline, buttonStyle);
-            DrawCoreObjectToggle("wfHull", "Create Volume", WorldFlowEditorContext.CoreObjectTool.Volume, buttonStyle);
-            DrawCoreObjectToggle("wfSurface", "Create Shape", WorldFlowEditorContext.CoreObjectTool.Shape, buttonStyle);
+            DrawCoreObjectToggle("wfHull", "Create Hull", WorldFlowEditorContext.CoreObjectTool.Volume, buttonStyle);
+            DrawCoreObjectToggle("wfSurface", "Create Nurbs", WorldFlowEditorContext.CoreObjectTool.Shape, buttonStyle);
         }
 
         private static void DrawCoreObjectToggle(string icon, string tooltip,

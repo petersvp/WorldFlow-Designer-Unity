@@ -27,7 +27,7 @@ namespace PiDev.WorldFlow.Editor
             RecordGesture();
             if (previewOwner!=null && strokeOwner==previewOwner && !previewOwner.McPreviewLost)
             {
-                if (previewOwner.HasMcPreview) TerrainLivePreview.QueueMcPublication(previewOwner);
+                if (previewOwner.HasMcPreview) TerrainLivePreview.QueuePendingRebuild(previewOwner);
                 return;
             }
             EndGpuStroke();
@@ -54,7 +54,7 @@ namespace PiDev.WorldFlow.Editor
             UnityEditor.SceneManagement.EditorSceneManager.sceneSaving += (scene,_)=>
             {
                 FlushGpuStroke();
-                TerrainLivePreview.FlushPublications(scene);
+                TerrainLivePreview.LogPendingRebuilds(scene);
             };
             EditorApplication.playModeStateChanged += _=>FlushGpuStroke();
             Undo.undoRedoEvent += CancelGpuStroke;
@@ -96,6 +96,14 @@ namespace PiDev.WorldFlow.Editor
 
         static bool Paint(CanvasLayer layer) => layer is HeightfieldPaintLayer ||
             layer is PaintDensityFieldLayer || layer is PaintHermiteLayer;
+
+        internal static bool IsSculptContext(WorldFlowEditorContext context) =>
+            context!=null && context.Object is TerrainFieldObject &&
+            context.Layer is HeightfieldPaintLayer or PaintDensityFieldLayer or PaintHermiteLayer;
+
+        internal static bool HasTerrainToolContext(WorldFlowEditorContext context) =>
+            IsSculptContext(context) || context!=null && context.Object is TerrainFieldObject &&
+                context.Layer is ImageHeightfieldLayer or HeightmapDensityFieldLayer or HeightFieldHermiteLayer;
 
         static bool Editable(CanvasLayer layer,TerrainFieldObject owner) =>
             CanSculpt(layer,owner) && layer.isEnabled;

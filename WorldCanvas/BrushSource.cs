@@ -7,6 +7,8 @@ namespace PiDev.WorldFlow.Core
     [ExecuteAlways]
     public class BrushSource : MonoBehaviour, IVolumeProvider, IPolygonProvider
     {
+        const int HierarchyHashSeed=17;
+        const int HierarchyHashMultiplier=31;
         [HideInInspector] public ShapeCollection shapes = new();
         [HideInInspector] public bool standalone;
         [HideInInspector] public CanvasElement binding;
@@ -14,7 +16,7 @@ namespace PiDev.WorldFlow.Core
         [NonSerialized] CanvasObject previous;
         [NonSerialized] Matrix4x4 last;
         [NonSerialized] Dictionary<string,(IList<ConvexHullPoints> hulls,Bounds bounds)> regions=new();
-        [NonSerialized] int sibling;
+        [NonSerialized] int sibling,hierarchyPath;
         [NonSerialized] bool dirty = true;
 
         public CanvasElement Layer => binding != null ? binding : GetComponentInParent<CanvasLayer>(true);
@@ -58,28 +60,43 @@ namespace PiDev.WorldFlow.Core
         {
             CanvasObject owner=Active?Owner:null;
             Matrix4x4 m=owner!=null?owner.transform.worldToLocalMatrix*transform.localToWorldMatrix:default;
-            if (!dirty && previous==owner && last==m && sibling==LayerOrder) return;
+            if (!dirty && previous==owner && last==m && sibling==LayerOrder && hierarchyPath==HierarchyPathHash) return;
             Refresh();
         }
 
         int LayerOrder => Layer is CanvasLayer layer ? layer.transform.GetSiblingIndex() : -1;
 
+        // Track the full ancestor path so sibling reordering invalidates authored CSG order.
+        int HierarchyPathHash
+        {
+            get
+            {
+                int hash=HierarchyHashSeed;
+                for (Transform current=transform;current!=null;current=current.parent)
+                    hash=unchecked(hash*HierarchyHashMultiplier+current.GetSiblingIndex());
+                return hash;
+            }
+        }
+
         public void Refresh()
         {
             var owner=Active?Owner:null;
             var matrix=owner!=null?owner.transform.worldToLocalMatrix*transform.localToWorldMatrix:default;
-            if (previous!=owner || last!=matrix || sibling!=LayerOrder) Invalidate();
+            int currentSibling=LayerOrder;
+            int currentHierarchy=HierarchyPathHash;
+            if (previous!=owner || last!=matrix || sibling!=currentSibling || hierarchyPath!=currentHierarchy) Invalidate();
             dirty=false;
             previous=owner;
             last=matrix;
-            sibling=LayerOrder;
+            sibling=currentSibling;
+            hierarchyPath=currentHierarchy;
             if (previous is CSG.ConstructiveSolidObject csg) csg.dirty=true;
             if (previous is FloorPlan.FloorPlanObject plan) plan.RefreshPlans();
             if (previous is not Terrain.TerrainFieldObject terrain) return;
             var next=new Dictionary<string,(IList<ConvexHullPoints>,Bounds)>();
             foreach (var shape in shapes.entries)
             {
-                if (!shape.bound || !shape.visible || !(shape.main || shape.paintColor || shape.paintLod || shape.clip!=BrushClip.None)) continue;
+                if (!shape.visible || !(shape.main || shape.paintColor || shape.paintLod || shape.clip!=BrushClip.None)) continue;
                 var hulls=shape.GetHulls();
                 if (hulls.Count==0) continue;
                 if (regions.TryGetValue(shape.id,out var old) && old.hulls==hulls)

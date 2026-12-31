@@ -13,7 +13,7 @@ namespace PiDev.WorldFlow.Editor
         static Camera target;
         static readonly List<MeshRenderer> hidden=new();
         static readonly List<TerrainFieldObject> strokes=new();
-        static readonly List<TerrainFieldObject> publishing=new();
+        static readonly List<TerrainFieldObject> finishing=new();
         static readonly List<MeshRenderer> hiddenChunks=new();
         static readonly List<MeshRenderer> submittedSources=new();
         static Camera submittedCamera;
@@ -72,48 +72,42 @@ namespace PiDev.WorldFlow.Editor
             if (!strokes.Contains(terrain)) strokes.Add(terrain);
         }
 
-        internal static void QueueMcPublication(TerrainFieldObject terrain)
+        internal static void QueuePendingRebuild(TerrainFieldObject terrain)
         {
-            if (publishing.Contains(terrain)) return;
-            if (publishing.Count==0) EditorApplication.update+=Publish;
-            publishing.Add(terrain);
+            if (terrain==null || finishing.Contains(terrain)) return;
+            finishing.Add(terrain);
+            EditorApplication.update-=FinishPendingRebuilds;
+            EditorApplication.update+=FinishPendingRebuilds;
         }
 
-        static void Publish()
+        static void FinishPendingRebuilds()
         {
-            var terrain=publishing[0];
-            try
+            for (int i=finishing.Count-1;i>=0;i--)
             {
-                if (terrain!=null && !terrain.PublishMcChunk(false,TerrainSculpt.Drawing(terrain)))
+                var terrain=finishing[i];
+                if (terrain==null)
                 {
-                    if (publishing.Count>1)
-                    {
-                        publishing.RemoveAt(0);
-                        publishing.Add(terrain);
-                    }
-                    return;
+                    finishing.RemoveAt(i);
+                    continue;
                 }
+                if (TerrainSculpt.Drawing(terrain) || TerrainBakeQueue.HasPendingWork(terrain)) continue;
+                terrain.LogPendingMcRebuild();
+                finishing.RemoveAt(i);
             }
-            catch (System.Exception ex)
-            {
-                if (terrain!=null) terrain.ClearMcStroke();
-                Debug.LogException(ex);
-            }
-            publishing.RemoveAt(0);
-            if (publishing.Count==0) EditorApplication.update-=Publish;
+            if (finishing.Count==0) EditorApplication.update-=FinishPendingRebuilds;
         }
 
-        internal static void FlushPublications(UnityEngine.SceneManagement.Scene scene)
+        internal static void LogPendingRebuilds(UnityEngine.SceneManagement.Scene scene)
         {
             foreach (var terrain in strokes)
                 if (terrain!=null && terrain.HasMcPreview && (!scene.IsValid() || terrain.gameObject.scene==scene))
-                    while (!terrain.PublishMcChunk(true)) { }
+                    terrain.LogPendingMcRebuild();
         }
 
         static void FinishPreviews()
         {
             TerrainSculpt.FlushGpuStroke();
-            FlushPublications(default);
+            LogPendingRebuilds(default);
             ClearStrokes();
         }
 
@@ -124,8 +118,8 @@ namespace PiDev.WorldFlow.Editor
 
         static void ClearStrokes()
         {
-            EditorApplication.update-=Publish;
-            publishing.Clear();
+            EditorApplication.update-=FinishPendingRebuilds;
+            finishing.Clear();
             RestoreChunks();
             submittedCamera=null;
             submittedSources.Clear();

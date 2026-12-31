@@ -43,6 +43,14 @@ namespace PiDev.WorldFlow.Editor
             context.Canvas = selected.GetComponentInParent<WorldFlowCanvas>(true);
             context.Object = selected.GetComponentInParent<CanvasObject>(true);
             context.Layer = selected.GetComponentInParent<CanvasLayer>(true);
+            BrushSource source=selected.GetComponentInParent<BrushSource>(true);
+            if (source!=null)
+            {
+                if (context.Object==null) context.Object=source.Owner;
+                if (context.Layer==null) context.Layer=source.Layer as CanvasLayer;
+                if (context.Canvas==null && context.Object!=null)
+                    context.Canvas=context.Object.GetComponentInParent<WorldFlowCanvas>(true);
+            }
 
             if (context.Object == null && context.Layer == null && selected.GetComponent<PiDev.WorldFlow.FloorPlan.DrawingPlan>()==null)
                 context.ActiveCoreObjectTool = WorldFlowEditorContext.CoreObjectTool.None;
@@ -70,6 +78,19 @@ namespace PiDev.WorldFlow.Editor
             CoreToolChanged?.Invoke();
             if (tool is WorldFlowEditorContext.CoreObjectTool.Volume or WorldFlowEditorContext.CoreObjectTool.FloorPlan)
                 WorldFlowSubToolOverlay.ShowBrush();
+        }
+
+        public static void ActivateContext()
+        {
+            RefreshContext();
+            if (context.ActiveCoreObjectTool!=WorldFlowEditorContext.CoreObjectTool.None)
+            {
+                VolumeTool.Close();
+                FloorPlanTool.Cancel();
+                context.ActiveCoreObjectTool=WorldFlowEditorContext.CoreObjectTool.None;
+            }
+            ToolManager.SetActiveContext<WorldFlowToolContext>();
+            CoreToolChanged?.Invoke();
         }
 
         public static void OnSceneGUI(SceneView view)

@@ -267,8 +267,7 @@ namespace PiDev.WorldFlow.CSG
         IEnumerable<(BrushSource source,BrushShape shape)> Operands() =>
             from source in BrushSource.Sources(this)
             from shape in source.shapes.entries
-            where shape.bound && shape.visible
-            orderby source.Layer is CanvasLayer ? source.Layer.transform.GetSiblingIndex() : -1, shape.order
+            where shape.visible
             select (source,shape);
 
         public void Evaluate()=>EvaluateOperands(Operands(),false);

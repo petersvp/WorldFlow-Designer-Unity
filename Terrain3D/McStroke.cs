@@ -18,8 +18,7 @@ namespace PiDev.WorldFlow.Terrain
             public readonly int[] slotCounts;
             public bool failed;
             public readonly int vertexCapacity,indexCapacity;
-            public bool checking;
-            public AsyncGPUReadbackRequest countRequest;
+            public int countOffset=-1;
             public Vector2Int required;
             public bool Overflow => required.x>vertexCapacity || required.y>indexCapacity;
             public long Storage => (long)vertexCapacity*VertexBytes+(long)indexCapacity*sizeof(uint);
@@ -91,8 +90,8 @@ namespace PiDev.WorldFlow.Terrain
         ComputeShader strokeProgram;
         ComputeBuffer strokePick;
         ComputeBuffer layerCounts,layerRemap;
-        StrokeMesh[] layerTargets;
         int layerSlot;
+        internal ComputeBuffer StrokeCountBuffer=>layerCounts;
         static readonly uint[] NoHit={uint.MaxValue};
         int nextPick,lastPick;
         Vector3 pickPoint,pickNormal;
@@ -203,38 +202,20 @@ namespace PiDev.WorldFlow.Terrain
             {
                 Reserve(ref layerCounts,outputCount*slots,2*sizeof(uint));
                 Reserve(ref layerRemap,(n+1)*(n+1)*(n+1)*3,sizeof(uint));
-                layerTargets=new StrokeMesh[outputCount];
                 layerSlot=0;
+            }
+            else
+            {
+                Reserve(ref layerCounts,1,2*sizeof(uint));
+                layerSlot=-1;
             }
             try
             {
                 foreach (var step in RunMcTest(null,null,window))
                     throw new InvalidOperationException("GPU preview cannot wait for CPU geometry.");
-                if (layerEdit)
-                {
-                    // Counts never gate drawing. Only oversized chunks need another dispatch.
-                    var outputs=layerTargets;
-                    var read=AsyncGPUReadback.Request(layerCounts,outputs.Length*slots*2*sizeof(uint),0,request=>
-                    {
-                        var counts=request.hasError ? default : request.GetData<Vector2Int>();
-                        for (int i=0;i<outputs.Length;i++)
-                        {
-                            var target=outputs[i];
-                            if (target==null || target.epoch!=epoch) continue;
-                            target.failed=request.hasError || counts[i*slots].x>=ClipFailure;
-                            if (!target.failed)
-                            {
-                                target.required=counts[i*slots];
-                                for (int s=0;s<slots;s++) target.slotCounts[s]=counts[i*slots+s].y;
-                            }
-                            target.checking=false;
-                        }
-                    });
-                    foreach (var target in outputs) target.countRequest=read;
-                }
                 return true;
             }
-            finally { strokeTargets=null; layerTargets=null; }
+            finally { strokeTargets=null; }
         }
 
         internal void TintStroke(Dictionary<Vector3Int,StrokeMesh> targets,
@@ -270,12 +251,10 @@ namespace PiDev.WorldFlow.Terrain
             }
         }
 
-        const int ClipFailure=1<<30;
-
         void EmitStroke(McJob job,Vector3Int firstCell,Vector3Int lastCell,ComputeShader mc)
         {
             strokeTargets.TryGetValue(job.key,out var target);
-            bool packed=layerTargets!=null;
+            bool packed=layerSlot>=0;
             var capacity=OutputCapacity(job.key,packed,target);
             if (target!=null && (target.side!=n || target.slotCounts.Length!=StrokeSlots ||
                 target.vertexCapacity!=capacity.x || target.indexCapacity!=capacity.y))
@@ -287,7 +266,7 @@ namespace PiDev.WorldFlow.Terrain
             if (target==null) strokeTargets.Add(job.key,target=new StrokeMesh(n,capacity,StrokeSlots));
             target.failed=false;
             target.epoch=strokeEpoch;
-            target.checking=packed;
+            target.countOffset=packed ? layerSlot*StrokeSlots : -1;
             target.required=default;
             var start=job.key*n-firstVoxel;
             var low=Vector3Int.Max(Vector3Int.zero,firstCell-start);
@@ -308,7 +287,6 @@ namespace PiDev.WorldFlow.Terrain
             cs.SetInt("_HashMask",mcHashEntries.Length-1);
             if (packed)
             {
-                layerTargets[layerSlot]=target;
                 cs.SetInt("_LayerSlot",layerSlot*StrokeSlots);
                 cs.SetInt("_SlotCount",StrokeSlots);
                 layerSlot++;

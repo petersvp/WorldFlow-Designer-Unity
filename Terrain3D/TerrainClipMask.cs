@@ -92,7 +92,7 @@ namespace PiDev.WorldFlow.Terrain
             foreach (var source in BrushSource.Sources(owner))
             foreach (var shape in source.shapes.entries)
             {
-                if (!shape.bound || !shape.visible || !(shape.main || shape.paintColor || shape.paintLod || shape.clip!=BrushClip.None)) continue;
+                if (!shape.visible || !(shape.main || shape.paintColor || shape.paintLod || shape.clip!=BrushClip.None)) continue;
                 var points=shape.GetHulls();
                 if (points.Count==0) continue;
                 Matrix4x4 matrix=owner.transform.worldToLocalMatrix*source.transform.localToWorldMatrix;
@@ -115,7 +115,6 @@ namespace PiDev.WorldFlow.Terrain
                     brushes.Add((source.Layer is CanvasLayer ? source.Layer : null,shape,pieces));
                 }
             }
-            brushes.Sort((a,b)=>a.shape.order.CompareTo(b.shape.order));
             owner.lodPaint.EndShapes();
             Changed |= previous != Count;
             dirty |= Changed;

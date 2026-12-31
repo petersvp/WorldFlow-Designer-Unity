@@ -6,7 +6,7 @@ using UnityEngine;
 namespace PiDev.WorldFlow.Editor
 {
     [Icon("Packages/com.pidev.worldflow/Editor/UI/Icons/wfLogo.png")]
-    [EditorToolContext("WorldFlow", typeof(CanvasElement))]
+    [EditorToolContext("WorldFlow", null)]
     public class WorldFlowToolContext : EditorToolContext
     {
         bool previousHidden;
@@ -14,27 +14,54 @@ namespace PiDev.WorldFlow.Editor
         {
             previousHidden=Tools.hidden;
             WorldFlowEditor.CoreToolChanged+=UpdateHandles;
+            Selection.selectionChanged+=UpdateHandles;
             ToolManager.activeToolChanged+=VolumeTool.ToolChanged;
             ToolManager.activeToolChanged+=FloorPlanTool.Cancel;
+            ToolManager.activeToolChanged+=UpdateHandles;
             UpdateHandles();
         }
 
-        void UpdateHandles() => Tools.hidden=previousHidden ||
-            WorldFlowEditor.context?.ActiveCoreObjectTool is WorldFlowEditorContext.CoreObjectTool.Volume or WorldFlowEditorContext.CoreObjectTool.FloorPlan;
+        void UpdateHandles()
+        {
+            WorldFlowEditor.RefreshContext();
+            var context=WorldFlowEditor.context;
+            bool coreToolHidesHandles=context!=null &&
+                context.ActiveCoreObjectTool is WorldFlowEditorContext.CoreObjectTool.Volume or
+                    WorldFlowEditorContext.CoreObjectTool.FloorPlan;
+            bool brushTransformHidesHandles=context!=null &&
+                context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.None &&
+                !TerrainSculpt.IsSculptContext(context) && VolumeTool.HasTransformHandleTarget;
+            Tools.hidden=previousHidden || coreToolHidesHandles || brushTransformHidesHandles;
+        }
 
         public override void OnToolGUI(EditorWindow window)
         {
-            if (window is SceneView scene && WorldFlowEditor.context?.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
+            if (window is not SceneView scene) return;
+            UpdateHandles();
+            var context=WorldFlowEditor.context;
+            if (context==null) return;
+            if (context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.None &&
+                TerrainSculpt.IsSculptContext(context)) return;
+            VolumeTool.DrawAll();
+            VolumeTool.DrawAllBounds();
+            if (context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
                 VolumeTool.Scene(scene);
-            if (window is SceneView drawing && WorldFlowEditor.context?.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.FloorPlan)
-                FloorPlanTool.Scene(drawing);
+            if (context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.FloorPlan)
+                FloorPlanTool.Scene(scene);
+            if (context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.None)
+            {
+                VolumeTool.DrawActiveShapeTransform();
+                VolumeTool.EditScene(scene);
+            }
         }
 
         public override void OnWillBeDeactivated()
         {
             WorldFlowEditor.CoreToolChanged-=UpdateHandles;
+            Selection.selectionChanged-=UpdateHandles;
             ToolManager.activeToolChanged-=VolumeTool.ToolChanged;
             ToolManager.activeToolChanged-=FloorPlanTool.Cancel;
+            ToolManager.activeToolChanged-=UpdateHandles;
             FloorPlanTool.Cancel();
             Tools.hidden=previousHidden;
             VolumeTool.Close();

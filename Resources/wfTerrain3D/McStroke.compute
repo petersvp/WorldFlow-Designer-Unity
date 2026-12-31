@@ -5,8 +5,8 @@
 #pragma kernel LayerIndices WF_LAYER
 #pragma kernel StrokePick
 #pragma kernel StrokeTint
-#pragma kernel CompactVertices
-#pragma kernel CompactIndices
+#pragma kernel CompactBatch
+#pragma target 5.1
 
 #include "MarchingCubesCommon.hlsl"
 #define WF_PAGE_LOOKUP_ONLY
@@ -146,55 +146,266 @@ void StrokeTint(uint3 thread : SV_DispatchThreadID)
     _StrokeVertices.Store(addr+40,0xff000000u|b.x|(b.y<<8)|(b.z<<16));
 }
 
-// Two count words, fixed-capacity vertex range, then the packed index list.
-// The remap is indexed by the existing welded edge ID. No spatial search.
-RWByteAddressBuffer _Compact;
-uint _IndexStart;
-uint _SourceTriangle,_DestinationIndex,_OrderedSlots;
-[numthreads(64,1,1)]
-void CompactVertices(uint3 thread : SV_DispatchThreadID)
+static const uint BatchMaxChunks=15, BatchMaxSlots=16, BatchOutputCountsOffset=7, BatchChunkStride=23;
+ByteAddressBuffer _BatchSourceVertices[BatchMaxChunks];
+ByteAddressBuffer _BatchSourceIndices[BatchMaxChunks];
+StructuredBuffer<uint2> _BatchSourceCounts;
+RWByteAddressBuffer _BatchOutput;
+uint _BatchChunkCount,_BatchHeaderBytes;
+
+#define BATCH_INDEX_CASE(i) case i: return _BatchSourceIndices[i].Load3(address);
+uint3 BatchLoadIndices(uint chunk,uint address)
 {
-    uint i=_CubeStart+thread.x;
-    if (i>=_CubeCount) return;
-    uint src=i*StrokeStride;
-    if (_StrokeVertices.Load(src+40)==0)
+    switch (chunk)
     {
-        _Remap[i]=0xffffffffu;
-        return;
+        BATCH_INDEX_CASE(0)
+        BATCH_INDEX_CASE(1)
+        BATCH_INDEX_CASE(2)
+        BATCH_INDEX_CASE(3)
+        BATCH_INDEX_CASE(4)
+        BATCH_INDEX_CASE(5)
+        BATCH_INDEX_CASE(6)
+        BATCH_INDEX_CASE(7)
+        BATCH_INDEX_CASE(8)
+        BATCH_INDEX_CASE(9)
+        BATCH_INDEX_CASE(10)
+        BATCH_INDEX_CASE(11)
+        BATCH_INDEX_CASE(12)
+        BATCH_INDEX_CASE(13)
+        BATCH_INDEX_CASE(14)
+        default: return uint3(0,0,0);
     }
-    uint slot;
-    _Compact.InterlockedAdd(0,1,slot);
-    _Remap[i]=slot;
-    if (slot>=_VertexCapacity) return;
-    uint dst=8+slot*StrokeStride;
-    uint2 baseTint=(uint2)asfloat(_StrokeVertices.Load2(src+52));
-    uint color=baseTint.x|(baseTint.y<<16)|0xff000000u;
-    _Compact.Store4(dst,_StrokeVertices.Load4(src));
-    _Compact.Store4(dst+16,_StrokeVertices.Load4(src+16));
-    _Compact.Store2(dst+32,_StrokeVertices.Load2(src+32));
-    _Compact.Store(dst+40,color);
-    _Compact.Store2(dst+44,_StrokeVertices.Load2(src+44));
-    _Compact.Store2(dst+52,asuint(SculptBytes(color).rg/255));
-    _Compact.Store4(dst+60,_StrokeVertices.Load4(src+60));
-    _Compact.Store4(dst+76,_StrokeVertices.Load4(src+76));
+}
+#undef BATCH_INDEX_CASE
+
+void BatchCopyTriangle(uint chunk,uint3 source,uint destination)
+{
+    switch (chunk)
+    {
+        case 0:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[0].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 1:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[1].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 2:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[2].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 3:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[3].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 4:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[4].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 5:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[5].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 6:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[6].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 7:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[7].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 8:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[8].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 9:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[9].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 10:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[10].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 11:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[11].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 12:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[12].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 13:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[13].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        case 14:
+        {
+            [unroll]
+            for (uint vertex=0;vertex<3;vertex++)
+            {
+                [unroll]
+                for (uint word=0;word<23;word++)
+                    _BatchOutput.Store(destination+vertex*StrokeStride+word*4,
+                        _BatchSourceVertices[14].Load(source[vertex]+word*4));
+            }
+            break;
+        }
+        default: return;
+    }
 }
 
 [numthreads(64,1,1)]
-void CompactIndices(uint3 thread : SV_DispatchThreadID)
+void CompactBatch(uint3 thread : SV_DispatchThreadID,uint3 groupId : SV_GroupID)
 {
-    uint i=_CubeStart+thread.x;
-    if (i>=_CubeCount) return;
-    uint3 tri=_StrokeIndices.Load3((i+_SourceTriangle)*12);
-    if (tri.x==tri.y) return;
-    uint3 mapped=uint3(_Remap[tri.x],_Remap[tri.y],_Remap[tri.z]);
-    if (any(mapped==0xffffffffu)) return;
-    uint slot;
-    _Compact.InterlockedAdd(4,3,slot);
-    if (_OrderedSlots!=0) slot=_DestinationIndex+i*3;
-    if (slot+3>_IndexCapacity) return;
-    _Compact.Store3(_IndexStart+slot*4,mapped);
+    uint chunk=groupId.y,slot=groupId.z,triIndex=thread.x;
+    if (chunk>=_BatchChunkCount) return;
+    uint descriptor=chunk*BatchChunkStride*4;
+    uint stride=_BatchOutput.Load(descriptor);
+    uint slots=_BatchOutput.Load(descriptor+4);
+    uint dataOffset=_BatchOutput.Load(descriptor+8);
+    uint slotCapacity=_BatchOutput.Load(descriptor+12);
+    uint sourceCountOffset=_BatchOutput.Load(descriptor+16);
+    if (slot>=slots) return;
+    uint sourceCount=stride;
+    if (sourceCountOffset!=0xffffffffu)
+    {
+        sourceCount=_BatchSourceCounts[sourceCountOffset+slot].y;
+        if (slot==0 && triIndex==0)
+        {
+            uint sourceVertices=_BatchSourceCounts[sourceCountOffset].x;
+            bool failed=(sourceVertices&0x40000000u)!=0;
+            uint required=sourceVertices&~0x40000000u;
+            [loop]
+            for (uint s=0;s<slots;s++)
+                required=max(required,_BatchSourceCounts[sourceCountOffset+s].y);
+            if (failed) required|=0x40000000u;
+            _BatchOutput.Store(descriptor+24,required);
+        }
+    }
+    if (triIndex>=min(sourceCount,stride)/3) return;
+    uint sourceIndex=(slot*stride+triIndex*3)*4;
+    uint3 tri=BatchLoadIndices(chunk,sourceIndex);
+    if (tri.x==tri.y || tri.y==tri.z || tri.z==tri.x) return;
+    uint outputVertex;
+    uint countAddress=descriptor+(BatchOutputCountsOffset+slot)*4;
+    _BatchOutput.InterlockedAdd(countAddress,3,outputVertex);
+    if (outputVertex+3>slotCapacity) return;
+    uint destination=(_BatchHeaderBytes+dataOffset+slot*slotCapacity*StrokeStride+outputVertex*StrokeStride);
+    uint3 source=tri*StrokeStride;
+    BatchCopyTriangle(chunk,source,destination);
 }
-
 [numthreads(64,1,1)]
 void StrokeIndices(uint3 thread : SV_DispatchThreadID)
 {

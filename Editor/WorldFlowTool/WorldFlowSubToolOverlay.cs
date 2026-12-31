@@ -30,7 +30,9 @@ namespace PiDev.WorldFlow.Editor
 
         protected override Layout supportedLayouts => Layout.Panel;
 
-        public bool visible => WorldFlowOverlay.IsAvailable;
+        public bool visible => WorldFlowOverlay.IsAvailable &&
+            (CoreToolActive || VolumeTool.HasContextEditableShapes() || VolumeTool.HasActiveShapeSelection() ||
+                VolumeTool.HasShapeCollectionSelection() || HasTerrainControls());
 
         public override void OnCreated()
         {
@@ -73,9 +75,11 @@ namespace PiDev.WorldFlow.Editor
                     FloorPlanTool.Panel();
                 else if (CoreToolActive && WorldFlowEditor.context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
                     VolumeTool.Panel();
-                else if (!CoreToolActive && VolumeTool.SelectedPanel()) { }
-                else if (CoreToolActive || !TerrainSculpt.DrawControls())
+                else if (CoreToolActive)
                     EditorGUILayout.LabelField("TODO: Subtool for " + displayName,EditorStyles.wordWrappedLabel);
+                else if (VolumeTool.EditPanel()) { }
+                else if (VolumeTool.EditShapesPanel()) { }
+                else TerrainSculpt.DrawControls();
                 if (EditorGUI.EndChangeCheck()) SceneView.RepaintAll();
             }
             finally { EditorGUIUtility.labelWidth=previous; }
@@ -91,12 +95,22 @@ namespace PiDev.WorldFlow.Editor
         }
 
         static bool CoreToolActive => ToolManager.activeContextType==typeof(WorldFlowToolContext) &&
+            WorldFlowEditor.context!=null &&
             WorldFlowEditor.context.ActiveCoreObjectTool!=WorldFlowEditorContext.CoreObjectTool.None;
+
+        static bool HasTerrainControls()
+        {
+            return TerrainSculpt.HasTerrainToolContext(WorldFlowEditor.context);
+        }
 
         static string ContextName(WorldFlowEditorContext context)
         {
             if (CoreToolActive && context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
-                return "Volume • "+(context.Object!=null?context.Object.name:"WorldFlow");
+                return "Hull • "+(context.Object!=null?context.Object.name:"WorldFlow");
+            if (CoreToolActive && context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Spline)
+                return "Spline";
+            if (CoreToolActive && context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Shape)
+                return "Nurbs";
             if (CoreToolActive) return context.ActiveCoreObjectTool.ToString();
             if (context.Object is TerrainFieldObject)
             {

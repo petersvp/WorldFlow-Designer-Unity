@@ -85,7 +85,6 @@ namespace PiDev.WorldFlow.Editor
                     var editedScene=gpuOwner.gameObject.scene;
                     if (!editedScene.isDirty) UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(editedScene);
                     TerrainLivePreview.TrackStroke(gpuOwner);
-                    TerrainLivePreview.QueueMcPublication(gpuOwner);
                 }
                 else if (previewOwner==null || gpuOwner.HasMcPreview)
                     TerrainBakeQueue.RequestStroke(gpuLayer,gpuOwner,region);
@@ -137,7 +136,7 @@ namespace PiDev.WorldFlow.Editor
             {
                 owner.SetStrokeActive(false);
                 if (queueMeshes && layer!=null && owner.isActiveAndEnabled && owner.HasMcPreview && !owner.McPreviewLost)
-                    TerrainLivePreview.QueueMcPublication(owner);
+                    TerrainLivePreview.QueuePendingRebuild(owner);
                 else owner.ClearMcStroke();
             }
         }
@@ -178,7 +177,6 @@ namespace PiDev.WorldFlow.Editor
                 if (scene!=null && owner.PreviewMcRegions(scene.camera,regions))
                 {
                     TerrainLivePreview.TrackStroke(owner);
-                    TerrainLivePreview.QueueMcPublication(owner);
                 }
                 else foreach (var region in regions) owner.RequestMeshing(region);
             }

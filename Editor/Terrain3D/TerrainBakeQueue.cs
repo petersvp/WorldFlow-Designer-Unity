@@ -28,6 +28,7 @@ namespace PiDev.WorldFlow.Editor
         static readonly List<CanvasLayer> selectedLayers=new();
         static readonly Dictionary<int,(TerrainFieldObject owner,Bounds region)> lodStrokes=new();
         static readonly Dictionary<int,(TerrainFieldObject owner,Bounds region)> colorStrokes=new();
+        static readonly HashSet<TerrainFieldObject> movingOwners=new();
         static Request current;
         static IEnumerator<int> steps;
         static int progress = -1;
@@ -100,6 +101,12 @@ namespace PiDev.WorldFlow.Editor
             if (current!=null && current.owner==height && !current.explicitBake) Stop();
         }
 
+        internal static bool HasPendingWork(TerrainFieldObject owner)
+        {
+            if (current!=null && current.owner==owner) return true;
+            return pending.Exists(x=>x.owner==owner);
+        }
+
         static void Cancel(TerrainFieldObject owner)
         {
             if (owner!=null) owner.ClearMcStroke();
@@ -148,6 +155,7 @@ namespace PiDev.WorldFlow.Editor
             selectedLayers.Clear();
             lodStrokes.Clear();
             colorStrokes.Clear();
+            movingOwners.Clear();
             EditorApplication.update -= Tick;
         }
 
@@ -188,7 +196,6 @@ namespace PiDev.WorldFlow.Editor
                     if (!current.explicitBake && !current.stroke && owner.PreviewPendingLayers(camera))
                     {
                         TerrainLivePreview.TrackStroke(owner);
-                        TerrainLivePreview.QueueMcPublication(owner);
                         current=null;
                         SceneView.RepaintAll();
                         return;
@@ -343,13 +350,24 @@ namespace PiDev.WorldFlow.Editor
         // Observe its actual transform without consuming or owning the gesture.
         static void TrackLayerMotion(SceneView scene)
         {
-            if (Event.current.type!=EventType.Repaint || GUIUtility.hotControl==0 ||
-                EditorApplication.isPlayingOrWillChangePlaymode) return;
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+            if (GUIUtility.hotControl==0)
+            {
+                foreach (var owner in movingOwners)
+                    if (owner!=null) TerrainLivePreview.QueuePendingRebuild(owner);
+                movingOwners.Clear();
+                return;
+            }
+            if (Event.current.type!=EventType.Repaint) return;
             foreach (var layer in selectedLayers)
             {
                 if (layer==null || !layer.isActiveAndEnabled || !layer.isEnabled) continue;
                 var owner=layer.GetComponentInParent<DensityFieldObject>();
-                if (owner!=null) LayerChanged(layer,owner,true);
+                if (owner==null) continue;
+                var matrix=owner.transform.worldToLocalMatrix*layer.transform.localToWorldMatrix;
+                if (layerTransforms.TryGetValue(layer,out var previous) && matrix==previous) continue;
+                movingOwners.Add(owner);
+                LayerChanged(layer,owner,true);
             }
         }
 
@@ -361,6 +379,7 @@ namespace PiDev.WorldFlow.Editor
                 if (transformOnly && matrix==previous) return;
                 layerTransforms[layer]=matrix;
             }
+            if (transformOnly) movingOwners.Add(owner);
             if (!Footprint(layer,owner,out var box)) { owner.RequestMeshing(); return; }
             if (footprints.TryGetValue(layer,out var old) && old!=box) owner.RequestMeshing(old);
             owner.RequestMeshing(box);
@@ -493,8 +512,11 @@ namespace PiDev.WorldFlow.Editor
                     owner.RequestMeshing(density.densityFieldSettings.terrainBounds);
                 }
                 else if (layer!=null) LayerChanged(layer,owner,c is Transform);
-                else if (c is TerrainFieldObject || layer != null || c is Volume || c.GetComponent<Volume>()!=null || c == owner.transform)
+                else if (c is TerrainFieldObject || c is Volume || c.GetComponent<Volume>()!=null || c == owner.transform)
+                {
+                    if (c==owner.transform) movingOwners.Add(owner);
                     owner.RequestMeshing();
+                }
             }
             return changes;
         }

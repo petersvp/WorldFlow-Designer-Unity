@@ -12,6 +12,7 @@ namespace PiDev.WorldFlow.Terrain
         [NonSerialized] readonly Dictionary<Vector3Int,TerrainMesher.StrokeMesh> strokeMeshes=new();
         [NonSerialized] MaterialPropertyBlock strokeProperties;
         [NonSerialized] int previewEpoch;
+        [NonSerialized] int loggedPreviewEpoch;
         [NonSerialized] Transform strokeRoot;
         [NonSerialized] bool requireStandardBake;
 
@@ -127,6 +128,28 @@ namespace PiDev.WorldFlow.Terrain
             }
         }
 
+        public void LogPendingMcRebuild()
+        {
+            if (strokeMeshes.Count==0 || loggedPreviewEpoch==previewEpoch) return;
+            var coordinates=new List<Vector3Int>(strokeMeshes.Keys);
+            coordinates.Sort((a,b)=>
+            {
+                int order=a.x.CompareTo(b.x);
+                if (order!=0) return order;
+                order=a.y.CompareTo(b.y);
+                return order!=0 ? order:a.z.CompareTo(b.z);
+            });
+            var text=new System.Text.StringBuilder();
+            for (int i=0;i<coordinates.Count;i++)
+            {
+                if (i!=0) text.Append(' ');
+                var coordinate=coordinates[i];
+                text.Append('(').Append(coordinate.x).Append(',').Append(coordinate.y).Append(',').Append(coordinate.z).Append(')');
+            }
+            loggedPreviewEpoch=previewEpoch;
+            BakeTrace.Log($"MC pending rebuild chunks={coordinates.Count} coords={text}");
+        }
+
         public void ClearMcStroke()
         {
             CancelMcPublication();
@@ -135,6 +158,8 @@ namespace PiDev.WorldFlow.Terrain
             foreach (var target in strokeMeshes.Values) target.Dispose();
             strokeMeshes.Clear();
             strokeRoot=null;
+            previewEpoch=0;
+            loggedPreviewEpoch=0;
         }
 
     }

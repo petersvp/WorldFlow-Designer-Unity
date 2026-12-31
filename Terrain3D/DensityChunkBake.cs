@@ -159,13 +159,6 @@ namespace PiDev.WorldFlow.Terrain
             if (LegacyMcTest)
             {
                 if (batchOwner==null || scheduled==0) yield break;
-#if UNITY_EDITOR
-                if (deferred && !Application.isPlaying && SystemInfo.supportsAsyncGPUReadback)
-                {
-                    foreach (var step in ReadMcSurfaces(settings,assign)) yield return step;
-                    yield break;
-                }
-#endif
                 using var worker=new ChunkMeshWorker(this,settings);
                 foreach (var step in worker.Pump(RunMcTest(worker,null),assign)) yield return step;
                 yield break;
