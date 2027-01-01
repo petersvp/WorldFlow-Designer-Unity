@@ -31,7 +31,8 @@ namespace PiDev.WorldFlow.Editor
         protected override Layout supportedLayouts => Layout.Panel;
 
         public bool visible => WorldFlowOverlay.IsAvailable &&
-            (CoreToolActive || VolumeTool.HasContextEditableShapes() || VolumeTool.HasActiveShapeSelection() ||
+            (WorldFlowEditor.ActiveCreateTool!=WorldFlowEditorContext.CreateTool.None ||
+                CoreToolActive || VolumeTool.HasContextEditableShapes() || VolumeTool.HasActiveShapeSelection() ||
                 VolumeTool.HasShapeCollectionSelection() || HasTerrainControls());
 
         public override void OnCreated()
@@ -40,7 +41,7 @@ namespace PiDev.WorldFlow.Editor
             OnSelectionChanged();
             ToolManager.activeContextChanged += OnSelectionChanged;
             ToolManager.activeToolChanged += OnSelectionChanged;
-            WorldFlowEditor.CoreToolChanged += OnSelectionChanged;
+            WorldFlowEditor.ToolModeChanged += OnSelectionChanged;
             ShowRequested += ShowControls;
             Selection.selectionChanged += OnSelectionChanged;
         }
@@ -49,7 +50,7 @@ namespace PiDev.WorldFlow.Editor
         {
             ToolManager.activeContextChanged -= OnSelectionChanged;
             ToolManager.activeToolChanged -= OnSelectionChanged;
-            WorldFlowEditor.CoreToolChanged -= OnSelectionChanged;
+            WorldFlowEditor.ToolModeChanged -= OnSelectionChanged;
             ShowRequested -= ShowControls;
             Selection.selectionChanged -= OnSelectionChanged;
             panel = null;
@@ -71,10 +72,12 @@ namespace PiDev.WorldFlow.Editor
             {
                 EditorGUIUtility.labelWidth=LabelWidth;
                 EditorGUI.BeginChangeCheck();
-                if (CoreToolActive && WorldFlowEditor.context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.FloorPlan)
-                    FloorPlanTool.Panel();
-                else if (CoreToolActive && WorldFlowEditor.context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
+                if (WorldFlowEditor.ActiveCreateTool==WorldFlowEditorContext.CreateTool.Hull)
                     VolumeTool.Panel();
+                else if (WorldFlowEditor.ActiveCreateTool!=WorldFlowEditorContext.CreateTool.None)
+                    EditorGUILayout.LabelField("TODO: Create " + WorldFlowEditor.ActiveCreateTool,EditorStyles.wordWrappedLabel);
+                else if (CoreToolActive && WorldFlowEditor.context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.FloorPlan)
+                    FloorPlanTool.Panel();
                 else if (CoreToolActive)
                     EditorGUILayout.LabelField("TODO: Subtool for " + displayName,EditorStyles.wordWrappedLabel);
                 else if (VolumeTool.EditPanel()) { }
@@ -105,12 +108,10 @@ namespace PiDev.WorldFlow.Editor
 
         static string ContextName(WorldFlowEditorContext context)
         {
-            if (CoreToolActive && context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
+            if (WorldFlowEditor.ActiveCreateTool==WorldFlowEditorContext.CreateTool.Hull)
                 return "Hull • "+(context.Object!=null?context.Object.name:"WorldFlow");
-            if (CoreToolActive && context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Spline)
-                return "Spline";
-            if (CoreToolActive && context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Shape)
-                return "Nurbs";
+            if (WorldFlowEditor.ActiveCreateTool==WorldFlowEditorContext.CreateTool.Spline) return "Spline";
+            if (WorldFlowEditor.ActiveCreateTool==WorldFlowEditorContext.CreateTool.Nurbs) return "Nurbs";
             if (CoreToolActive) return context.ActiveCoreObjectTool.ToString();
             if (context.Object is TerrainFieldObject)
             {

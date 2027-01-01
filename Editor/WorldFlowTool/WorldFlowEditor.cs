@@ -16,6 +16,7 @@ namespace PiDev.WorldFlow.Editor
         //    - Element 
 
         public static WorldFlowEditorContext context;
+        public static WorldFlowEditorContext.CreateTool ActiveCreateTool { get; private set; }
 
         public static void Activate()
         {
@@ -63,10 +64,57 @@ namespace PiDev.WorldFlow.Editor
                 context.SelectedComponent = context.Canvas;
         }
 
-        internal static event System.Action CoreToolChanged;
+        internal static event System.Action ToolModeChanged;
+
+        public static void SetCreateTool(WorldFlowEditorContext.CreateTool tool)
+        {
+            if (tool==WorldFlowEditorContext.CreateTool.None)
+            {
+                StopCreateFlow();
+                return;
+            }
+            if (tool is not (WorldFlowEditorContext.CreateTool.Spline or
+                WorldFlowEditorContext.CreateTool.Hull or WorldFlowEditorContext.CreateTool.Nurbs)) return;
+            if (ActiveCreateTool==tool)
+            {
+                StopCreateFlow();
+                return;
+            }
+            ClearCreateFlow();
+            ActiveCreateTool=tool;
+            SceneView.duringSceneGui+=CreateSceneGUI;
+            if (tool==WorldFlowEditorContext.CreateTool.Hull) WorldFlowSubToolOverlay.ShowBrush();
+            ToolModeChanged?.Invoke();
+            SceneView.RepaintAll();
+        }
+
+        public static void StopCreateFlow()
+        {
+            if (ActiveCreateTool==WorldFlowEditorContext.CreateTool.None) return;
+            ClearCreateFlow();
+            ToolModeChanged?.Invoke();
+            SceneView.RepaintAll();
+        }
+
+        static void ClearCreateFlow()
+        {
+            SceneView.duringSceneGui-=CreateSceneGUI;
+            ActiveCreateTool=WorldFlowEditorContext.CreateTool.None;
+            VolumeTool.Cancel();
+        }
+
+        static void CreateSceneGUI(SceneView view)
+        {
+            RefreshContext();
+            if (ActiveCreateTool!=WorldFlowEditorContext.CreateTool.Hull) return;
+            VolumeTool.DrawAll();
+            VolumeTool.DrawAllBounds();
+            VolumeTool.Scene(view);
+        }
 
         public static void SetActiveCoreObjectTool(WorldFlowEditorContext.CoreObjectTool tool)
         {
+            StopCreateFlow();
             RefreshContext();
             if (context.ActiveCoreObjectTool!=tool) { VolumeTool.Close(); FloorPlanTool.Cancel(); }
             context.ActiveCoreObjectTool = tool;
@@ -75,13 +123,14 @@ namespace PiDev.WorldFlow.Editor
                 ToolManager.SetActiveContext<GameObjectToolContext>();
             else
                 ToolManager.SetActiveContext<WorldFlowToolContext>();
-            CoreToolChanged?.Invoke();
-            if (tool is WorldFlowEditorContext.CoreObjectTool.Volume or WorldFlowEditorContext.CoreObjectTool.FloorPlan)
+            ToolModeChanged?.Invoke();
+            if (tool==WorldFlowEditorContext.CoreObjectTool.FloorPlan)
                 WorldFlowSubToolOverlay.ShowBrush();
         }
 
         public static void ActivateContext()
         {
+            StopCreateFlow();
             RefreshContext();
             if (context.ActiveCoreObjectTool!=WorldFlowEditorContext.CoreObjectTool.None)
             {
@@ -90,7 +139,7 @@ namespace PiDev.WorldFlow.Editor
                 context.ActiveCoreObjectTool=WorldFlowEditorContext.CoreObjectTool.None;
             }
             ToolManager.SetActiveContext<WorldFlowToolContext>();
-            CoreToolChanged?.Invoke();
+            ToolModeChanged?.Invoke();
         }
 
         public static void OnSceneGUI(SceneView view)

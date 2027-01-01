@@ -24,8 +24,9 @@ namespace PiDev.WorldFlow.Editor
         public override void OnToolGUI(EditorWindow window)
         {
             if (window is not SceneView sceneView) return;
+            if (WorldFlowEditor.ActiveCreateTool!=WorldFlowEditorContext.CreateTool.None) return;
             if (ToolManager.activeContextType==typeof(WorldFlowToolContext) &&
-                WorldFlowEditor.context?.ActiveCoreObjectTool is WorldFlowEditorContext.CoreObjectTool.Volume or WorldFlowEditorContext.CoreObjectTool.FloorPlan) return;
+                WorldFlowEditor.context?.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.FloorPlan) return;
 
             TerrainSculpt.SceneGUI(sceneView);
         }

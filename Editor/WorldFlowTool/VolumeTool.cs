@@ -3,7 +3,6 @@ using PiDev.WorldFlow.Core;
 using PiDev.WorldFlow.Terrain;
 using PiDev.WorldFlow.Editor.UI;
 using UnityEditor;
-using UnityEditor.IMGUI.Controls;
 using UnityEngine;
 
 namespace PiDev.WorldFlow.Editor
@@ -19,6 +18,12 @@ namespace PiDev.WorldFlow.Editor
         const float ToolbarHeight=26f;
         const float BoundsLabelOffset=1f;
         const float BoundsAlpha=.32f;
+        const float InactiveShapeAlpha=.08f;
+        const float StairStepHandleSize=.075f;
+        const float CornerHandleSize=.075f;
+        const float EdgeHandleSize=.06f;
+        const float FaceHandleSize=.065f;
+        const float ShiftSnapMultiplier=.25f;
         static ShapeMode shapeMode;
         static PlacementPlane placementPlane=PlacementPlane.XZ;
         static Plane workPlane;
@@ -39,7 +44,6 @@ namespace PiDev.WorldFlow.Editor
         static SceneView view;
         static PlacementPhase phase;
         static float heightReference, startingHeight;
-        static readonly BoxBoundsHandle boundsHandle=new();
         static BrushShape Selected => selected!=null ? selected.shapes.entries.Find(s=>s.id==selection) : null;
         static bool HasPlacementHeight(BrushKind kind) =>
             kind is not (BrushKind.ProfileSpin or BrushKind.ProfileExtrusion or BrushKind.Text or BrushKind.Mesh or BrushKind.Convex);
@@ -224,7 +228,7 @@ namespace PiDev.WorldFlow.Editor
         public static bool EditPanel()
         {
             var context=WorldFlowEditor.context;
-            if (context==null || context.Object==null ||
+            if (context==null || context.Object==null || TerrainSculpt.HasTerrainToolContext(context) ||
                 UnityEditor.EditorTools.ToolManager.activeContextType==typeof(WorldFlowToolContext) &&
                 context.ActiveCoreObjectTool!=WorldFlowEditorContext.CoreObjectTool.None) return false;
             SyncSelection(context.Object);
@@ -302,7 +306,8 @@ namespace PiDev.WorldFlow.Editor
 
         public static bool EditShapesPanel()
         {
-            if (UnityEditor.EditorTools.ToolManager.activeContextType==typeof(WorldFlowToolContext) ||
+            if (TerrainSculpt.HasTerrainToolContext(WorldFlowEditor.context) ||
+                UnityEditor.EditorTools.ToolManager.activeContextType==typeof(WorldFlowToolContext) ||
                 HasActiveShapeSelection() || !HasShapeCollectionSelection()) return false;
             if (GUILayout.Button("Edit Shapes")) WorldFlowEditor.ActivateContext();
             return true;
@@ -440,10 +445,13 @@ namespace PiDev.WorldFlow.Editor
             if (!HasTransformHandleTarget) return;
             var source=selected;
             var shape=Selected;
+            if (shape.kind==BrushKind.Box && Tools.current==Tool.Scale) return;
             var host=source.transform;
             Quaternion shapeRotation=Quaternion.Euler(shape.rotation);
             Quaternion worldRotation=host.rotation*shapeRotation;
-            Vector3 centerOffset=Tools.pivotMode==PivotMode.Center?ShapeCenter(shape):Vector3.zero;
+            Vector3 centerOffset=shape.kind==BrushKind.Box
+                ?new Vector3(0,ShapeHeight(shape)*.5f,0)
+                :Tools.pivotMode==PivotMode.Center?ShapeCenter(shape):Vector3.zero;
             Vector3 localPivot=shape.position+shapeRotation*Vector3.Scale(shape.scale,centerOffset);
             Vector3 worldPivot=host.TransformPoint(localPivot);
             float handleSize=HandleUtility.GetHandleSize(worldPivot);
@@ -455,6 +463,8 @@ namespace PiDev.WorldFlow.Editor
                     Vector3 nextPosition=Handles.PositionHandle(worldPivot,handleRotation);
                     if (EditorGUI.EndChangeCheck())
                     {
+                        nextPosition=SnapPosition(worldPivot,nextPosition,handleRotation,
+                            Tools.pivotRotation==PivotRotation.Global);
                         Undo.RecordObject(source,"Move brush");
                         shape.position=host.InverseTransformPoint(nextPosition)-
                             shapeRotation*Vector3.Scale(shape.scale,centerOffset);
@@ -469,6 +479,8 @@ namespace PiDev.WorldFlow.Editor
                         Quaternion nextWorldRotation=Tools.pivotRotation==PivotRotation.Local
                             ?nextHandleRotation
                             :nextHandleRotation*worldRotation;
+                        nextWorldRotation=SnapRotation(worldRotation,nextWorldRotation,
+                            Tools.pivotRotation==PivotRotation.Local);
                         ApplyShapeRotation(source,shape,worldPivot,nextWorldRotation,centerOffset);
                     }
                     break;
@@ -477,6 +489,7 @@ namespace PiDev.WorldFlow.Editor
                     Vector3 nextScale=Handles.ScaleHandle(shape.scale,worldPivot,worldRotation,handleSize);
                     if (EditorGUI.EndChangeCheck())
                     {
+                        nextScale=SnapScale(shape.scale,nextScale);
                         Undo.RecordObject(source,"Scale brush");
                         shape.position=host.InverseTransformPoint(worldPivot)-
                             shapeRotation*Vector3.Scale(nextScale,centerOffset);
@@ -492,14 +505,127 @@ namespace PiDev.WorldFlow.Editor
                     Handles.TransformHandle(ref transformedPosition,ref transformedHandleRotation,ref transformedScale);
                     if (EditorGUI.EndChangeCheck())
                     {
+                        transformedPosition=SnapPosition(worldPivot,transformedPosition,handleRotation,
+                            Tools.pivotRotation==PivotRotation.Global);
                         Quaternion transformedWorldRotation=Tools.pivotRotation==PivotRotation.Local
                             ?transformedHandleRotation
                             :transformedHandleRotation*worldRotation;
+                        transformedWorldRotation=SnapRotation(worldRotation,transformedWorldRotation,
+                            Tools.pivotRotation==PivotRotation.Local);
+                        transformedScale=SnapScale(shape.scale,transformedScale);
                         ApplyShapeTransform(source,shape,transformedPosition,transformedWorldRotation,
                             transformedScale,centerOffset);
                     }
                     break;
             }
+        }
+
+        public static bool HandleDelete()
+        {
+            var e=Event.current;
+            if (e.type==EventType.ValidateCommand && e.commandName=="Delete")
+            {
+                e.Use();
+                return true;
+            }
+            if (e.type==EventType.ExecuteCommand && e.commandName=="Delete")
+            {
+                DeleteActiveShape();
+                e.Use();
+                return true;
+            }
+            return false;
+        }
+
+        internal static void DeleteActiveShape()
+        {
+            var context=WorldFlowEditor.context;
+            if (context==null || context.Object==null) return;
+            SyncSelection(context.Object);
+            var source=selected;
+            var shape=Selected;
+            if (source==null || shape==null || source.Locked || shape.locked) return;
+
+            int group=Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Delete brush");
+            var owner=source.Owner;
+            if (source.shapes.entries.Count==1)
+            {
+                var go=source.gameObject;
+                var components=go.GetComponents<Component>();
+                bool onlyBrushAndTransform=components.Length==2 &&
+                    (components[0]==source || components[1]==source) &&
+                    (components[0]==go.transform || components[1]==go.transform);
+                if (go.transform.childCount==0 && onlyBrushAndTransform)
+                    Undo.DestroyObjectImmediate(go);
+                else Undo.DestroyObjectImmediate(source);
+            }
+            else
+            {
+                Undo.RecordObject(source,"Delete brush");
+                source.shapes.entries.Remove(shape);
+                Changed(source);
+            }
+            Undo.CollapseUndoOperations(group);
+            selected=null;
+            selection=null;
+            observedSelection=null;
+            observedOwner=null;
+            if (owner!=null) SyncSelection(owner);
+            SceneView.RepaintAll();
+        }
+
+        internal static void DuplicateActiveSelection()
+        {
+            WorldFlowEditor.RefreshContext();
+            var context=WorldFlowEditor.context;
+            if (UnityEditor.EditorTools.ToolManager.activeContextType!=typeof(WorldFlowToolContext) ||
+                context==null || context.Object==null ||
+                context.ActiveCoreObjectTool!=WorldFlowEditorContext.CoreObjectTool.None ||
+                WorldFlowEditor.ActiveCreateTool!=WorldFlowEditorContext.CreateTool.None ||
+                TerrainSculpt.HasTerrainToolContext(context) || !HasActiveShapeSelection()) return;
+            var source=selected;
+            var shape=Selected;
+            if (source==null || shape==null || source.Locked || shape.locked) return;
+            if (source.shapes.entries.Count==1)
+            {
+                int choice=EditorUtility.DisplayDialogComplex("Duplicate",
+                    "Choose what to duplicate.","Shape","Cancel","Active GameObject");
+                if (choice==1) return;
+                if (choice==2)
+                {
+                    DuplicateActiveGameObject(context.SelectedObject);
+                    return;
+                }
+            }
+            DuplicateShapeEntry(source,shape);
+        }
+
+        static void DuplicateShapeEntry(BrushSource source,BrushShape shape)
+        {
+            int index=source.shapes.entries.IndexOf(shape);
+            if (index<0) return;
+            var copy=Copy(shape);
+            int group=Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Duplicate brush");
+            Undo.RecordObject(source,"Duplicate brush");
+            source.shapes.entries.Insert(index+1,copy);
+            Changed(source);
+            Undo.CollapseUndoOperations(group);
+            SetActiveShape(source,copy);
+        }
+
+        static void DuplicateActiveGameObject(GameObject gameObject)
+        {
+            if (gameObject==null) return;
+            int group=Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Duplicate GameObject");
+            var duplicate=GameObjectUtility.DuplicateGameObject(gameObject);
+            Undo.CollapseUndoOperations(group);
+            if (duplicate==null) return;
+            Selection.activeGameObject=duplicate;
+            WorldFlowEditor.RefreshContext();
+            SceneView.RepaintAll();
         }
 
         static Vector3 ShapeCenter(BrushShape shape)
@@ -737,7 +863,7 @@ namespace PiDev.WorldFlow.Editor
                 point.y=0;
                 if (EditorSnapSettings.gridSnapEnabled || EditorSnapSettings.incrementalSnapActive)
                 {
-                    var step=EditorSnapSettings.move;
+                    var step=EditorSnapSettings.move*CurrentSnapMultiplier;
                     var origin=EditorSnapSettings.incrementalSnapActive && capture!=0 ? start : Vector3.zero;
                     Vector3 xAxis=frame.TransformVector(orientation*Vector3.right);
                     Vector3 zAxis=frame.TransformVector(orientation*Vector3.forward);
@@ -791,7 +917,7 @@ namespace PiDev.WorldFlow.Editor
                     Vector3 axis=frame.TransformVector(orientation*Vector3.up);
                     float step=(Mathf.Abs(axis.x)*EditorSnapSettings.move.x+
                         Mathf.Abs(axis.y)*EditorSnapSettings.move.y+
-                        Mathf.Abs(axis.z)*EditorSnapSettings.move.z)/axis.magnitude;
+                        Mathf.Abs(axis.z)*EditorSnapSettings.move.z)/axis.magnitude*CurrentSnapMultiplier;
                     if (step>0) height=Mathf.Max(MinimumExtent,Mathf.Round(height/step)*step);
                 }
                 if (shape.kind==BrushKind.Arch) shape.rise=Mathf.Max(MinimumExtent,height-shape.spring);
@@ -821,32 +947,189 @@ namespace PiDev.WorldFlow.Editor
             float width=Mathf.Max(MinimumExtent,shape.width);
             float height=Mathf.Max(MinimumExtent,ShapeHeight(shape));
             float depth=Mathf.Max(MinimumExtent,shape.depth);
-            boundsHandle.center=new Vector3(0,height*.5f,0);
-            boundsHandle.size=new Vector3(width,height,depth);
-            Color color=shape.operation==BrushOperation.Difference ||
-                shape.blend==DensityFieldObject.LayerBlendMode.Difference?Color.red:Color.cyan;
-            color.a=BoundsAlpha;
-            bool changed;
-            using (new Handles.DrawingScope(frame.localToWorldMatrix*shape.Placement))
-            using (new Handles.DrawingScope(color))
+            var bounds=new Bounds(new Vector3(0,height*.5f,0),new Vector3(width,height,depth));
+            if (DrawSelectionBoxHandles(frame,shape,bounds,$"{shape.kind} Bounds",out var nextMin,out var nextMax))
             {
-                boundsHandle.SetColor(color);
-                Handles.Label(new Vector3(-width*.5f,height+BoundsLabelOffset,-depth*.5f),$"{shape.kind} Bounds");
-                EditorGUI.BeginChangeCheck();
-                boundsHandle.DrawHandle();
-                changed=EditorGUI.EndChangeCheck();
+                ClampBounds(ref nextMin,ref nextMax,bounds.min,bounds.max);
+                float nextHeight=Mathf.Max(MinimumExtent,nextMax.y-nextMin.y);
+                Vector3 baseOffset=new((nextMin.x+nextMax.x)*.5f,nextMin.y,(nextMin.z+nextMax.z)*.5f);
+                Undo.RecordObject(source,"Edit brush bounds");
+                shape.position+=Quaternion.Euler(shape.rotation)*Vector3.Scale(shape.scale,baseOffset);
+                shape.width=Mathf.Max(MinimumExtent,nextMax.x-nextMin.x);
+                shape.depth=Mathf.Max(MinimumExtent,nextMax.z-nextMin.z);
+                if (shape.kind==BrushKind.Arch) shape.rise=Mathf.Max(MinimumExtent,nextHeight-shape.spring);
+                else shape.height=nextHeight;
+                Changed(source);
             }
-            if (!changed) return;
-            Vector3 nextSize=boundsHandle.size;
-            float nextHeight=Mathf.Max(MinimumExtent,nextSize.y);
-            Vector3 baseOffset=new(boundsHandle.center.x,boundsHandle.center.y-nextHeight*.5f,boundsHandle.center.z);
-            Undo.RecordObject(source,"Edit brush bounds");
-            shape.position+=Quaternion.Euler(shape.rotation)*Vector3.Scale(shape.scale,baseOffset);
-            shape.width=Mathf.Max(MinimumExtent,nextSize.x);
-            shape.depth=Mathf.Max(MinimumExtent,nextSize.z);
-            if (shape.kind==BrushKind.Arch) shape.rise=Mathf.Max(MinimumExtent,nextHeight-shape.spring);
-            else shape.height=nextHeight;
-            Changed(source);
+            if (shape.kind==BrushKind.Stairs) DrawStairStepHandle(frame,shape,source);
+        }
+
+        static void DrawStairStepHandle(Transform frame,BrushShape shape,BrushSource source)
+        {
+            Vector3 localPosition=new(shape.width*.5f,ShapeHeight(shape)*.5f,0);
+            Vector3 worldPosition=frame.TransformPoint(shape.Placement.MultiplyPoint3x4(localPosition));
+            Vector3 axis=frame.TransformDirection(Quaternion.Euler(shape.rotation)*Vector3.right).normalized;
+            float size=HandleUtility.GetHandleSize(worldPosition)*StairStepHandleSize;
+            using (new Handles.DrawingScope(Matrix4x4.identity))
+            using (new Handles.DrawingScope(Color.white))
+            {
+                Handles.Label(worldPosition+axis*size*2,$"Steps {shape.sides}");
+                EditorGUI.BeginChangeCheck();
+                float step=EditorSnapSettings.gridSnapEnabled?CurrentSnapMultiplier:0f;
+                float nextSteps=Handles.ScaleValueHandle(Mathf.Max(1,shape.sides),worldPosition,
+                    Quaternion.FromToRotation(Vector3.up,axis),size,Handles.CubeHandleCap,step);
+                if (!EditorGUI.EndChangeCheck()) return;
+                Undo.RecordObject(source,"Change stair step count");
+                shape.sides=Mathf.Max(1,Mathf.RoundToInt(nextSteps));
+                Changed(source);
+            }
+        }
+
+        static float CurrentSnapMultiplier => Event.current.shift?ShiftSnapMultiplier:1f;
+
+        static Vector3 GetMoveSnap(Quaternion handleRotation) => new(
+            GetMoveSnapAlong(handleRotation*Vector3.right),
+            GetMoveSnapAlong(handleRotation*Vector3.up),
+            GetMoveSnapAlong(handleRotation*Vector3.forward));
+
+        static float GetMoveSnapAlong(Vector3 worldDirection)
+        {
+            if (!EditorSnapSettings.gridSnapEnabled || worldDirection.sqrMagnitude<=MinimumExtent*MinimumExtent)
+                return 0f;
+            worldDirection.Normalize();
+            Vector3 step=EditorSnapSettings.move*CurrentSnapMultiplier;
+            return Mathf.Abs(worldDirection.x)*step.x+Mathf.Abs(worldDirection.y)*step.y+
+                Mathf.Abs(worldDirection.z)*step.z;
+        }
+
+        static Vector3 SnapPosition(Vector3 original,Vector3 moved,Quaternion handleRotation,bool global)
+        {
+            if (!EditorSnapSettings.gridSnapEnabled) return moved;
+            if (global)
+                return SnapToSteps(moved,EditorSnapSettings.gridSize*CurrentSnapMultiplier);
+            Vector3 delta=Quaternion.Inverse(handleRotation)*(moved-original);
+            delta=SnapToSteps(delta,EditorSnapSettings.move*CurrentSnapMultiplier);
+            return original+handleRotation*delta;
+        }
+
+        static Quaternion SnapRotation(Quaternion original,Quaternion moved,bool localAxes)
+        {
+            if (!EditorSnapSettings.gridSnapEnabled) return moved;
+            float step=EditorSnapSettings.rotate*CurrentSnapMultiplier;
+            if (step<=MinimumExtent) return moved;
+            Quaternion delta=localAxes?Quaternion.Inverse(original)*moved:moved*Quaternion.Inverse(original);
+            delta.ToAngleAxis(out float angle,out Vector3 axis);
+            if (angle>180f) angle-=360f;
+            angle=Mathf.Round(angle/step)*step;
+            delta=Quaternion.AngleAxis(angle,axis);
+            return localAxes?original*delta:delta*original;
+        }
+
+        static Vector3 SnapScale(Vector3 original,Vector3 moved)
+        {
+            if (!EditorSnapSettings.gridSnapEnabled) return moved;
+            float step=EditorSnapSettings.scale*CurrentSnapMultiplier;
+            if (step<=MinimumExtent) return moved;
+            Vector3 delta=SnapToSteps(moved-original,Vector3.one*step);
+            return original+delta;
+        }
+
+        static Vector3 SnapToSteps(Vector3 value,Vector3 steps)
+        {
+            for (int axis=0;axis<3;axis++)
+                if (steps[axis]>MinimumExtent) value[axis]=Mathf.Round(value[axis]/steps[axis])*steps[axis];
+            return value;
+        }
+
+        static bool DrawSelectionBoxHandles(Transform frame,BrushShape shape,Bounds bounds,string label,
+            out Vector3 nextMin,out Vector3 nextMax)
+        {
+            Vector3 min=bounds.min,max=bounds.max;
+            nextMin=min;
+            nextMax=max;
+            Matrix4x4 shapeToWorld=frame.localToWorldMatrix*shape.Placement;
+            Matrix4x4 worldToShape=shapeToWorld.inverse;
+            Quaternion handleRotation=frame.rotation*Quaternion.Euler(shape.rotation);
+            Quaternion inverseHandleRotation=Quaternion.Inverse(handleRotation);
+            Matrix4x4 handlesMatrix=Matrix4x4.Rotate(handleRotation);
+            Color wireColor=shape.operation==BrushOperation.Difference ||
+                shape.blend==DensityFieldObject.LayerBlendMode.Difference?Color.red:Color.cyan;
+            wireColor.a=BoundsAlpha;
+            bool changed;
+            using (new Handles.DrawingScope(Matrix4x4.identity))
+            {
+                using (new Handles.DrawingScope(wireColor))
+                {
+                    for (int x=-1;x<=1;x+=2)
+                    for (int y=-1;y<=1;y+=2)
+                        Handles.DrawLine(shapeToWorld.MultiplyPoint3x4(new Vector3(x<0?min.x:max.x,y<0?min.y:max.y,min.z)),
+                            shapeToWorld.MultiplyPoint3x4(new Vector3(x<0?min.x:max.x,y<0?min.y:max.y,max.z)));
+                    for (int x=-1;x<=1;x+=2)
+                    for (int z=-1;z<=1;z+=2)
+                        Handles.DrawLine(shapeToWorld.MultiplyPoint3x4(new Vector3(x<0?min.x:max.x,min.y,z<0?min.z:max.z)),
+                            shapeToWorld.MultiplyPoint3x4(new Vector3(x<0?min.x:max.x,max.y,z<0?min.z:max.z)));
+                    for (int y=-1;y<=1;y+=2)
+                    for (int z=-1;z<=1;z+=2)
+                        Handles.DrawLine(shapeToWorld.MultiplyPoint3x4(new Vector3(min.x,y<0?min.y:max.y,z<0?min.z:max.z)),
+                            shapeToWorld.MultiplyPoint3x4(new Vector3(max.x,y<0?min.y:max.y,z<0?min.z:max.z)));
+                    Vector3 labelPosition=shapeToWorld.MultiplyPoint3x4(new Vector3(min.x,max.y+BoundsLabelOffset,min.z));
+                    Handles.Label(labelPosition,label);
+                }
+                using (new Handles.DrawingScope(handlesMatrix))
+                {
+                    EditorGUI.BeginChangeCheck();
+                    for (int x=-1;x<=1;x++)
+                    for (int y=-1;y<=1;y++)
+                    for (int z=-1;z<=1;z++)
+                    {
+                        int dimensions=(x!=0?1:0)+(y!=0?1:0)+(z!=0?1:0);
+                        if (dimensions==0) continue;
+                        Vector3 side=new(x,y,z);
+                        Vector3 point=new(x<0?min.x:x>0?max.x:(min.x+max.x)*.5f,
+                            y<0?min.y:y>0?max.y:(min.y+max.y)*.5f,
+                            z<0?min.z:z>0?max.z:(min.z+max.z)*.5f);
+                        Vector3 worldPoint=shapeToWorld.MultiplyPoint3x4(point);
+                        Vector3 handlePoint=inverseHandleRotation*worldPoint;
+                        float handleFactor=dimensions==3?CornerHandleSize:dimensions==2?EdgeHandleSize:FaceHandleSize;
+                        float size=HandleUtility.GetHandleSize(worldPoint)*handleFactor;
+                        Vector3 moved=handlePoint;
+                        Handles.CapFunction cap=dimensions==3?Handles.CubeHandleCap:
+                            dimensions==2?Handles.SphereHandleCap:Handles.RectangleHandleCap;
+                        using (new Handles.DrawingScope(Color.white))
+                        {
+                            if (dimensions==3)
+                                moved=Handles.FreeMoveHandle(handlePoint,size,GetMoveSnap(handleRotation),cap);
+                            else if (dimensions==1)
+                            {
+                                Vector3 axis=x!=0?shapeToWorld.MultiplyVector(Vector3.right):
+                                    y!=0?shapeToWorld.MultiplyVector(Vector3.up):shapeToWorld.MultiplyVector(Vector3.forward);
+                                float sideSign=x!=0?side.x:y!=0?side.y:side.z;
+                                float snap=GetMoveSnapAlong(axis);
+                                moved=Handles.Slider(handlePoint,inverseHandleRotation*(axis*sideSign),size,cap,snap);
+                            }
+                            else
+                            {
+                                Vector3 first=x!=0?shapeToWorld.MultiplyVector(Vector3.right):
+                                    y!=0?shapeToWorld.MultiplyVector(Vector3.up):shapeToWorld.MultiplyVector(Vector3.forward);
+                                Vector3 second=z!=0?shapeToWorld.MultiplyVector(Vector3.forward):
+                                    y!=0?shapeToWorld.MultiplyVector(Vector3.up):shapeToWorld.MultiplyVector(Vector3.right);
+                                Vector3 normal=Vector3.Cross(first,second).normalized;
+                                Vector2 snap=new(GetMoveSnapAlong(first),GetMoveSnapAlong(second));
+                                int controlId=GUIUtility.GetControlID(FocusType.Passive);
+                                moved=Handles.Slider2D(controlId,handlePoint,inverseHandleRotation*normal,
+                                    inverseHandleRotation*first,inverseHandleRotation*second,size,cap,snap);
+                            }
+                        }
+                        Vector3 worldDelta=handleRotation*(moved-handlePoint);
+                        Vector3 delta=worldToShape.MultiplyVector(worldDelta);
+                        if (x<0) nextMin.x+=delta.x; else if (x>0) nextMax.x+=delta.x;
+                        if (y<0) nextMin.y+=delta.y; else if (y>0) nextMax.y+=delta.y;
+                        if (z<0) nextMin.z+=delta.z; else if (z>0) nextMax.z+=delta.z;
+                    }
+                    changed=EditorGUI.EndChangeCheck();
+                }
+            }
+            return changed && (nextMin!=min || nextMax!=max);
         }
 
         static void DrawCustomShapeBounds(Transform frame,BrushShape shape,BrushSource source)
@@ -869,34 +1152,30 @@ namespace PiDev.WorldFlow.Editor
             }
             Vector3 currentSize=bounds.size;
             if (currentSize.x<MinimumExtent || currentSize.y<MinimumExtent || currentSize.z<MinimumExtent) return;
-            boundsHandle.center=bounds.center;
-            boundsHandle.size=currentSize;
-            Color color=shape.operation==BrushOperation.Difference ||
-                shape.blend==DensityFieldObject.LayerBlendMode.Difference?Color.red:Color.cyan;
-            color.a=BoundsAlpha;
-            bool changed;
-            using (new Handles.DrawingScope(frame.localToWorldMatrix*shape.Placement))
-            using (new Handles.DrawingScope(color))
-            {
-                boundsHandle.SetColor(color);
-                Handles.Label(new Vector3(bounds.min.x,bounds.max.y+BoundsLabelOffset,bounds.min.z),$"{shape.kind} Bounds");
-                EditorGUI.BeginChangeCheck();
-                boundsHandle.DrawHandle();
-                changed=EditorGUI.EndChangeCheck();
-            }
-            if (!changed) return;
-            Vector3 nextSize=boundsHandle.size;
+            if (!DrawSelectionBoxHandles(frame,shape,bounds,$"{shape.kind} Bounds",out var nextMin,out var nextMax)) return;
+            ClampBounds(ref nextMin,ref nextMax,bounds.min,bounds.max);
+            Vector3 nextSize=nextMax-nextMin;
             nextSize.x=Mathf.Max(MinimumExtent,nextSize.x);
             nextSize.y=Mathf.Max(MinimumExtent,nextSize.y);
             nextSize.z=Mathf.Max(MinimumExtent,nextSize.z);
             Vector3 ratio=new(nextSize.x/currentSize.x,nextSize.y/currentSize.y,nextSize.z/currentSize.z);
             Vector3 nextScale=Vector3.Scale(shape.scale,ratio);
             Vector3 positionOffset=Quaternion.Euler(shape.rotation)*
-                (Vector3.Scale(shape.scale,boundsHandle.center)-Vector3.Scale(nextScale,bounds.center));
+                (Vector3.Scale(shape.scale,(nextMin+nextMax)*.5f)-Vector3.Scale(nextScale,bounds.center));
             Undo.RecordObject(source,"Edit brush bounds");
             shape.position+=positionOffset;
             shape.scale=nextScale;
             Changed(source);
+        }
+
+        static void ClampBounds(ref Vector3 min,ref Vector3 max,Vector3 originalMin,Vector3 originalMax)
+        {
+            for (int axis=0;axis<3;axis++)
+            {
+                if (max[axis]-min[axis]>=MinimumExtent) continue;
+                if (min[axis]!=originalMin[axis]) min[axis]=max[axis]-MinimumExtent;
+                else max[axis]=min[axis]+MinimumExtent;
+            }
         }
 
         static bool Blocked(GameObject go) => SceneVisibilityManager.instance.IsHidden(go) ||
@@ -906,7 +1185,7 @@ namespace PiDev.WorldFlow.Editor
         {
             var color=shape.operation==BrushOperation.Difference ||
                 shape.blend==DensityFieldObject.LayerBlendMode.Difference?Color.red:Color.cyan;
-            if (!highlight) color.a=.4f;
+            if (!highlight) color.a=InactiveShapeAlpha;
             using var scope=new Handles.DrawingScope(color);
             foreach (var face in BrushBoolean.Generate(shape,frame.localToWorldMatrix,shape.id,showHulls:true))
             {

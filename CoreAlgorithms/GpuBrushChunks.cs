@@ -60,8 +60,10 @@ namespace PiDev.WorldFlow.CSG
         {
             var next=new Dictionary<Vector3Int,List<Part>>();
             Vector3Int minSolid=default,maxSolid=default;
+            int shapeCount=0,hullCount=0,planeCount=0;
             foreach (var (source,shape) in operands)
             {
+                shapeCount++;
                 if (shape.metadataOnly) continue;
                 if (shape.operation==BrushOperation.Difference && next.Count==0) continue;
                 shape.GetHulls();
@@ -71,6 +73,8 @@ namespace PiDev.WorldFlow.CSG
                 int first=0;
                 foreach (var hull in shape.solids)
                 {
+                    hullCount++;
+                    planeCount+=hull.planes.Count;
                     var box=new Bounds(m.MultiplyPoint3x4(hull.points[0]),Vector3.zero);
                     foreach (var p in hull.points) box.Encapsulate(m.MultiplyPoint3x4(p));
                     var part=new Part { hull=hull,matrix=m,first=first,bounds=box,material=shape.material,
@@ -144,6 +148,8 @@ namespace PiDev.WorldFlow.CSG
                 if (chunk.work!=null) chunk.obsolete=true;
                 else Schedule(chunk);
             }
+            PiDev.WorldFlow.Terrain.BakeTrace.Log(
+                $"CSG GPU input shapes={shapeCount} hulls={hullCount} planes={planeCount} chunks={next.Count} pending={Pending} keys=[{string.Join(",",next.Keys)}]");
         }
 
         static bool Same(List<Part> a,List<Part> b)
@@ -216,11 +222,20 @@ namespace PiDev.WorldFlow.CSG
 
         void Publish(Chunk chunk)
         {
+            uint triangles=chunk.work.completedTriangles;
+            uint solidCells=chunk.work.solidCells;
+            uint candidateFaces=chunk.work.candidateFaces;
+            uint operations=chunk.work.operations;
+            uint pending=chunk.work.pending;
+            uint phase=chunk.work.phase;
+            int passes=chunk.work.passes;
             Mesh mesh=chunk.work.Publish("CSG "+chunk.key,out var materials);
             chunk.passes=chunk.work.passes;
             chunk.operations=chunk.work.operations;
             owner.SetOutput(chunk.key,Center(chunk.key),mesh,materials);
             chunk.mesh=mesh;
+            PiDev.WorldFlow.Terrain.BakeTrace.Log(
+                $"CSG GPU publish chunk={chunk.key} phase={phase} passes={passes} operations={operations} pending={pending} solidCells={solidCells} candidateFaces={candidateFaces} triangles={triangles} vertices={(mesh!=null?mesh.vertexCount:0)} materials={materials.Length}");
 #if UNITY_EDITOR
             if (!Application.IsPlaying(owner.gameObject)) UnityEditor.SceneView.RepaintAll();
 #endif

@@ -8,11 +8,10 @@ namespace PiDev.WorldFlow.Editor
         public enum CoreObjectTool
         {
             None,
-            Spline,
-            Volume,
-            Shape,
             FloorPlan
         }
+
+        public enum CreateTool { None, Spline, Hull, Nurbs }
 
         public WorldFlowCanvas Canvas;
         public CanvasObject Object;

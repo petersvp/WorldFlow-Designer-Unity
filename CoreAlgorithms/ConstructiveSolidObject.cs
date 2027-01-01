@@ -223,6 +223,7 @@ namespace PiDev.WorldFlow.CSG
             {
                 if (meshRoot==null || meshRoot.parent!=transform)
                 {
+                    Terrain.BakeTrace.Log($"WorldFlow CSG output dropped chunk={key} because [Meshes] is missing.");
                     ReleaseOwned(mesh);
                     return;
                 }
@@ -327,6 +328,7 @@ namespace PiDev.WorldFlow.CSG
             dirty=false;
             if (!isEnabled)
             {
+                Terrain.BakeTrace.Log("CSG rebuild skipped because the object is disabled.");
                 gpu?.Dispose();
                 gpu=null;
                 PruneOutputs(null);
@@ -336,13 +338,16 @@ namespace PiDev.WorldFlow.CSG
             }
             var operands=Operands().ToList();
             bool meshOperand=operands.Exists(item=>!item.shape.metadataOnly && item.shape.kind==BrushKind.Mesh);
+            bool useGpu=evaluation==EvaluationMode.GpuChunks && !meshOperand;
+            Terrain.BakeTrace.Log(
+                $"CSG route evaluation={evaluation} operands={operands.Count} meshOperand={meshOperand} solver={(useGpu?"GPU":"CPU")}");
             Material fallback=defaultMaterial;
             if (fallback==null && GraphicsSettings.currentRenderPipeline!=null)
                 fallback=GraphicsSettings.currentRenderPipeline.defaultMaterial;
 #if UNITY_EDITOR
             if (fallback==null) fallback=UnityEditor.AssetDatabase.GetBuiltinExtraResource<Material>("Default-Material.mat");
 #endif
-            if (evaluation==EvaluationMode.GpuChunks && !meshOperand)
+            if (useGpu)
             {
                 polygons.Clear(); intersections.Clear(); islands.Clear();
                 if (gpu!=null && gpu.Size!=chunkSize) { gpu.Dispose(); gpu=null; }
@@ -352,7 +357,7 @@ namespace PiDev.WorldFlow.CSG
                     if (shader==null || !SystemInfo.supportsComputeShaders || !SystemInfo.supportsAsyncGPUReadback)
                     {
                         evaluationStatus="GPU solver unavailable. Select CPU Polygons to evaluate this object.";
-                        Debug.LogError(evaluationStatus,this);
+                        Terrain.BakeTrace.Error(evaluationStatus,this);
                         return;
                     }
                     gpu=new GpuBrushChunks(this,shader);

@@ -14,7 +14,9 @@
 #define PHASE 5
 #define OVERFLOW 6
 #define OPERATIONS 7
-#define COUNTERS 8
+#define SOLID_CELLS 8
+#define CANDIDATE_FACES 9
+#define COUNTERS 10
 #define SOLID -1
 #define EMPTY -2
 #define CELL_PASS 0
@@ -226,6 +228,8 @@ void ResolveCell(uint address,Job cell)
 void QueueFaces(Job cell)
 {
     if (cell.plane!=SOLID) return;
+    uint solidCellIndex;
+    InterlockedAdd(_Progress[SOLID_CELLS],1,solidCellIndex);
     uint end=cell.first+cell.count;
     [loop] for (uint i=cell.first;i<end;)
     {
@@ -237,9 +241,11 @@ void QueueFaces(Job cell)
             i++;
         }
         if (abs(face)<6) continue;
-        uint index,unused;
-        if (!Allocate(1,0,index,unused)) return;
+        uint index,allocationUnused;
+        if (!Allocate(1,0,index,allocationUnused)) return;
         _Jobs[index]=Task(start,i-start,-6,0,face);
+        uint faceIndex;
+        InterlockedAdd(_Progress[CANDIDATE_FACES],1,faceIndex);
     }
 }
 

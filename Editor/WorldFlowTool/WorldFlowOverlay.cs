@@ -60,6 +60,9 @@ namespace PiDev.WorldFlow.Editor
         private void OnSelectionChanged()
         {
             WorldFlowEditor.RefreshContext();
+            if (WorldFlowEditor.ActiveCreateTool!=WorldFlowEditorContext.CreateTool.None &&
+                WorldFlowEditor.context.Object==null)
+                WorldFlowEditor.StopCreateFlow();
             // Context text changes the measured IMGUI width, so remeasure the toolbar.
             if (toolbarContent == null) return;
             toolbarContent.MarkDirtyLayout();
@@ -186,18 +189,15 @@ namespace PiDev.WorldFlow.Editor
 
         private static void DrawCoreObjectsFactory(GUIStyle buttonStyle)
         {
-            DrawCoreObjectToggle("fpSpline", "Create Spline", WorldFlowEditorContext.CoreObjectTool.Spline, buttonStyle);
-            DrawCoreObjectToggle("wfHull", "Create Hull", WorldFlowEditorContext.CoreObjectTool.Volume, buttonStyle);
-            DrawCoreObjectToggle("wfSurface", "Create Nurbs", WorldFlowEditorContext.CoreObjectTool.Shape, buttonStyle);
+            DrawCoreObjectToggle("fpSpline", "Create Spline", WorldFlowEditorContext.CreateTool.Spline, buttonStyle);
+            DrawCoreObjectToggle("wfHull", "Create Hull", WorldFlowEditorContext.CreateTool.Hull, buttonStyle);
+            DrawCoreObjectToggle("wfSurface", "Create Nurbs", WorldFlowEditorContext.CreateTool.Nurbs, buttonStyle);
         }
 
         private static void DrawCoreObjectToggle(string icon, string tooltip,
-            WorldFlowEditorContext.CoreObjectTool tool, GUIStyle style)
+            WorldFlowEditorContext.CreateTool tool, GUIStyle style)
         {
-            WorldFlowEditorContext context = WorldFlowEditor.context;
-            bool isActive = context != null &&
-                ToolManager.activeContextType == typeof(WorldFlowToolContext) &&
-                context.ActiveCoreObjectTool == tool;
+            bool isActive=WorldFlowEditor.ActiveCreateTool==tool;
             GUIContent content = WorldFlowIcons.Get(icon, "", tooltip, ContentType.Icon);
             float width = content.image != null
                 ? ToolbarIconWidth
@@ -206,9 +206,9 @@ namespace PiDev.WorldFlow.Editor
                 GUILayout.Width(width), GUILayout.Height(ToolbarHeight));
             if (nextActive != isActive)
             {
-                WorldFlowEditor.SetActiveCoreObjectTool(nextActive
+                WorldFlowEditor.SetCreateTool(nextActive
                     ? tool
-                    : WorldFlowEditorContext.CoreObjectTool.None);
+                    : WorldFlowEditorContext.CreateTool.None);
             }
         }
 

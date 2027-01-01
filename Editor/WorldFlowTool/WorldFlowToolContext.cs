@@ -1,5 +1,6 @@
 using UnityEditor;
 using UnityEditor.EditorTools;
+using UnityEditor.ShortcutManagement;
 using PiDev.WorldFlow.Core;
 using UnityEngine;
 
@@ -7,13 +8,23 @@ namespace PiDev.WorldFlow.Editor
 {
     [Icon("Packages/com.pidev.worldflow/Editor/UI/Icons/wfLogo.png")]
     [EditorToolContext("WorldFlow", null)]
-    public class WorldFlowToolContext : EditorToolContext
+    public class WorldFlowToolContext : EditorToolContext,IShortcutContext
     {
         bool previousHidden;
+        public bool active => ToolManager.activeContextType==typeof(WorldFlowToolContext);
+
+        [Shortcut("WorldFlow/Delete Active Brush",typeof(WorldFlowToolContext),KeyCode.Delete)]
+        static void DeleteActiveBrush() => VolumeTool.DeleteActiveShape();
+
+        [Shortcut("WorldFlow/Duplicate Brush or GameObject",typeof(WorldFlowToolContext),KeyCode.D,ShortcutModifiers.Action)]
+        static void DuplicateBrushOrGameObject() => VolumeTool.DuplicateActiveSelection();
+
         public override void OnActivated()
         {
+            WorldFlowEditor.StopCreateFlow();
+            ShortcutManager.RegisterContext(this);
             previousHidden=Tools.hidden;
-            WorldFlowEditor.CoreToolChanged+=UpdateHandles;
+            WorldFlowEditor.ToolModeChanged+=UpdateHandles;
             Selection.selectionChanged+=UpdateHandles;
             ToolManager.activeToolChanged+=VolumeTool.ToolChanged;
             ToolManager.activeToolChanged+=FloorPlanTool.Cancel;
@@ -26,8 +37,7 @@ namespace PiDev.WorldFlow.Editor
             WorldFlowEditor.RefreshContext();
             var context=WorldFlowEditor.context;
             bool coreToolHidesHandles=context!=null &&
-                context.ActiveCoreObjectTool is WorldFlowEditorContext.CoreObjectTool.Volume or
-                    WorldFlowEditorContext.CoreObjectTool.FloorPlan;
+                context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.FloorPlan;
             bool brushTransformHidesHandles=context!=null &&
                 context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.None &&
                 !TerrainSculpt.IsSculptContext(context) && VolumeTool.HasTransformHandleTarget;
@@ -38,14 +48,18 @@ namespace PiDev.WorldFlow.Editor
         {
             if (window is not SceneView scene) return;
             UpdateHandles();
+            if (VolumeTool.HandleDelete())
+            {
+                scene.Repaint();
+                return;
+            }
+            if (WorldFlowEditor.ActiveCreateTool!=WorldFlowEditorContext.CreateTool.None) return;
             var context=WorldFlowEditor.context;
             if (context==null) return;
             if (context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.None &&
                 TerrainSculpt.IsSculptContext(context)) return;
             VolumeTool.DrawAll();
             VolumeTool.DrawAllBounds();
-            if (context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.Volume)
-                VolumeTool.Scene(scene);
             if (context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.FloorPlan)
                 FloorPlanTool.Scene(scene);
             if (context.ActiveCoreObjectTool==WorldFlowEditorContext.CoreObjectTool.None)
@@ -57,7 +71,9 @@ namespace PiDev.WorldFlow.Editor
 
         public override void OnWillBeDeactivated()
         {
-            WorldFlowEditor.CoreToolChanged-=UpdateHandles;
+            WorldFlowEditor.StopCreateFlow();
+            ShortcutManager.UnregisterContext(this);
+            WorldFlowEditor.ToolModeChanged-=UpdateHandles;
             Selection.selectionChanged-=UpdateHandles;
             ToolManager.activeToolChanged-=VolumeTool.ToolChanged;
             ToolManager.activeToolChanged-=FloorPlanTool.Cancel;

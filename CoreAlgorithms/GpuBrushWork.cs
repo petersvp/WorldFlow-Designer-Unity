@@ -12,7 +12,8 @@ namespace PiDev.WorldFlow.CSG
     internal class GpuBrushWork : IDisposable
     {
         const int Width=64, MaxGroups=65535, JobStride=24, CornerStride=16, TriangleStride=48;
-        const int Cursor=0, Limit=1, Tail=2, Corners=3, Triangles=4, Phase=5, Overflow=6, Operations=7, Counters=8;
+        const int Cursor=0, Limit=1, Tail=2, Corners=3, Triangles=4, Phase=5, Overflow=6, Operations=7;
+        const int SolidCells=8, CandidateFaces=9, Counters=10;
         const int InitialJobs=2048, InitialCorners=16384, InitialTriangles=2048, Finished=3;
         const int JobOverflow=1, CornerOverflow=2, TriangleOverflow=4, InvalidCap=8;
         const float RelativeTolerance=1e-6f;
@@ -51,6 +52,9 @@ namespace PiDev.WorldFlow.CSG
         internal int passes { get; private set; }
         internal uint operations=>status[Operations];
         internal uint pending=>status[Tail]-status[Cursor];
+        internal uint completedTriangles=>status[Triangles];
+        internal uint solidCells=>status[SolidCells];
+        internal uint candidateFaces=>status[CandidateFaces];
         internal uint phase=>status[Phase];
         internal bool complete=>!waiting && phase==Finished;
         internal long ScratchBytes=>(long)jobCount*JobStride+(long)cornerCount*CornerStride+(long)triangleCount*TriangleStride;
